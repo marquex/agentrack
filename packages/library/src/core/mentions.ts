@@ -1,10 +1,12 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import type { IndexEntry } from "../types";
 import type { MentionEntry, MentionsFile } from "../types/mention";
 import { atomicWriteJSON } from "./file-io";
 import { computeComments, replayEvents } from "./events";
 import { generateId } from "./id";
+import type { TransactionContext } from "./transaction";
+import { currentTransactionContext } from "./transaction-context";
 
 const MENTIONS_FILE = "mentions.json";
 
@@ -46,9 +48,24 @@ export function readMentionsFile(dir: string): MentionsFile {
 /**
  * Write mentions.json atomically.
  */
-export async function writeMentionsFile(dir: string, data: MentionsFile): Promise<void> {
+export async function readMentionsFileWithContext(
+  dir: string,
+  context: TransactionContext,
+): Promise<MentionsFile> {
+  const contents = await context.read(MENTIONS_FILE);
+  return contents === undefined
+    ? {}
+    : (JSON.parse(Buffer.from(contents).toString("utf-8")) as MentionsFile);
+}
+
+export async function writeMentionsFile(
+  dir: string,
+  data: MentionsFile,
+  context?: TransactionContext,
+): Promise<void> {
+  context ??= currentTransactionContext();
   const filePath = join(dir, MENTIONS_FILE);
-  await atomicWriteJSON(filePath, data);
+  await atomicWriteJSON(filePath, data, context);
 }
 
 /**
@@ -56,10 +73,17 @@ export async function writeMentionsFile(dir: string, data: MentionsFile): Promis
  * Entries are grouped by mentionedUser and each array is kept sorted by id.
  * Immutably updates the file.
  */
-export async function addMentionEntries(dir: string, entries: MentionEntry[]): Promise<void> {
+export async function addMentionEntries(
+  dir: string,
+  entries: MentionEntry[],
+  context?: TransactionContext,
+): Promise<void> {
+  context ??= currentTransactionContext();
   if (entries.length === 0) return;
 
-  const mentions = readMentionsFile(dir);
+  const mentions = context
+    ? await readMentionsFileWithContext(dir, context)
+    : readMentionsFile(dir);
 
   for (const entry of entries) {
     const user = entry.mentionedUser;
@@ -69,23 +93,26 @@ export async function addMentionEntries(dir: string, entries: MentionEntry[]): P
     if (insertIdx === -1) {
       mentions[user] = [...existing, entry];
     } else {
-      mentions[user] = [
-        ...existing.slice(0, insertIdx),
-        entry,
-        ...existing.slice(insertIdx),
-      ];
+      mentions[user] = [...existing.slice(0, insertIdx), entry, ...existing.slice(insertIdx)];
     }
   }
 
-  await writeMentionsFile(dir, mentions);
+  await writeMentionsFile(dir, mentions, context);
 }
 
 /**
  * Remove all mention entries with the given commentId.
  * Cleans up empty user keys (no empty arrays left in the file).
  */
-export async function removeCommentMentions(dir: string, commentId: string): Promise<void> {
-  const mentions = readMentionsFile(dir);
+export async function removeCommentMentions(
+  dir: string,
+  commentId: string,
+  context?: TransactionContext,
+): Promise<void> {
+  context ??= currentTransactionContext();
+  const mentions = context
+    ? await readMentionsFileWithContext(dir, context)
+    : readMentionsFile(dir);
   let changed = false;
 
   for (const user of Object.keys(mentions)) {
@@ -110,8 +137,15 @@ export async function removeCommentMentions(dir: string, commentId: string): Pro
  * Remove all mention entries for a given issue ID.
  * Cleans up empty user keys.
  */
-export async function removeIssueMentions(dir: string, issueId: string): Promise<void> {
-  const mentions = readMentionsFile(dir);
+export async function removeIssueMentions(
+  dir: string,
+  issueId: string,
+  context?: TransactionContext,
+): Promise<void> {
+  context ??= currentTransactionContext();
+  const mentions = context
+    ? await readMentionsFileWithContext(dir, context)
+    : readMentionsFile(dir);
   let changed = false;
 
   for (const user of Object.keys(mentions)) {
@@ -141,16 +175,21 @@ export async function rebuildMentionsIndex(
   dir: string,
   issues: IndexEntry[],
   getRegisteredUsers: () => string[],
+  context?: TransactionContext,
 ): Promise<number> {
+  context ??= currentTransactionContext();
   const registeredUsers = getRegisteredUsers();
   const mentions: MentionsFile = {};
   let count = 0;
 
   for (const issue of issues) {
     const issueFilePath = join(dir, issue.path);
-    if (!existsSync(issueFilePath)) continue;
+    if (context) {
+      if ((await context.read(relative(context.trackerPath, issueFilePath))) === undefined)
+        continue;
+    } else if (!existsSync(issueFilePath)) continue;
 
-    const events = await replayEvents(issueFilePath);
+    const events = await replayEvents(issueFilePath, context);
     const comments = computeComments(events);
 
     for (const comment of comments) {
@@ -181,7 +220,7 @@ export async function rebuildMentionsIndex(
     mentions[user]!.sort((a, b) => a.id.localeCompare(b.id));
   }
 
-  await writeMentionsFile(dir, mentions);
+  await writeMentionsFile(dir, mentions, context);
   return count;
 }
 
@@ -189,19 +228,28 @@ export async function rebuildMentionsIndex(
  * Find a mention by ID across all user arrays.
  * Returns the entry and the user key, or null if not found.
  */
+export async function findMentionByIdWithContext(
+  dir: string,
+  id: string,
+  context: TransactionContext,
+): Promise<{ entry: MentionEntry; user: string } | null> {
+  return findMentionInFile(await readMentionsFileWithContext(dir, context), id);
+}
+
 export function findMentionById(
   dir: string,
   id: string,
 ): { entry: MentionEntry; user: string } | null {
-  const mentions = readMentionsFile(dir);
+  return findMentionInFile(readMentionsFile(dir), id);
+}
 
+function findMentionInFile(
+  mentions: MentionsFile,
+  id: string,
+): { entry: MentionEntry; user: string } | null {
   for (const user of Object.keys(mentions)) {
-    const entries = mentions[user]!;
-    const found = entries.find((e) => e.id === id);
-    if (found) {
-      return { entry: found, user };
-    }
+    const found = mentions[user]!.find((entry) => entry.id === id);
+    if (found) return { entry: found, user };
   }
-
   return null;
 }

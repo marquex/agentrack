@@ -69,64 +69,50 @@ describe("E2E: delete", () => {
     assertError(result, "NOT_FOUND");
   });
 
-  // ─── Cascade delete ───────────────────────────────────────────────────
+  // ─── Referenced deletion ──────────────────────────────────────────────
 
-  test("deletes issue with children — cascade", async () => {
+  test("rejects deleting an issue with children", async () => {
     const parentId = extractId(await runAgt(["create", "Parent"], dir));
-    const child1Id = extractId(
-      await runAgt(["create", "Child 1", "--parentId", parentId], dir),
-    );
-    const child2Id = extractId(
-      await runAgt(["create", "Child 2", "--parentId", parentId], dir),
-    );
+    const child1Id = extractId(await runAgt(["create", "Child 1", "--parentId", parentId], dir));
+    const child2Id = extractId(await runAgt(["create", "Child 2", "--parentId", parentId], dir));
 
     const result = await runAgt(["delete", parentId], dir);
 
-    assertSuccess(result);
-    const parsed = parseJson(result.stdout);
-    expect(parsed.deletedIds).toHaveLength(3);
-    expect(parsed.deletedIds).toContain(child1Id);
-    expect(parsed.deletedIds).toContain(child2Id);
-    expect(parsed.deletedIds).toContain(parentId);
-    // Target should be last
-    expect(parsed.deletedIds[parsed.deletedIds.length - 1]).toBe(parentId);
+    assertError(result, "HIERARCHY_CONSTRAINT");
+    const list = parseJson((await runAgt(["list"], dir)).stdout);
+    expect(list.map((issue: { id: string }) => issue.id).sort()).toEqual(
+      [parentId, child1Id, child2Id].sort(),
+    );
   });
 
-  test("deletes issue with grandchildren — depth-first cascade", async () => {
+  test("rejects deleting an issue with grandchildren", async () => {
     const gpId = extractId(await runAgt(["create", "Grandparent"], dir));
-    const parentId = extractId(
-      await runAgt(["create", "Parent", "--parentId", gpId], dir),
-    );
-    const childId = extractId(
-      await runAgt(["create", "Child", "--parentId", parentId], dir),
-    );
+    const parentId = extractId(await runAgt(["create", "Parent", "--parentId", gpId], dir));
+    const childId = extractId(await runAgt(["create", "Child", "--parentId", parentId], dir));
 
     const result = await runAgt(["delete", gpId], dir);
 
-    assertSuccess(result);
-    const parsed = parseJson(result.stdout);
-    expect(parsed.deletedIds).toHaveLength(3);
-    // Depth-first: child (leaf) first, then parent, then grandparent
-    expect(parsed.deletedIds[0]).toBe(childId);
-    expect(parsed.deletedIds[1]).toBe(parentId);
-    expect(parsed.deletedIds[2]).toBe(gpId);
+    assertError(result, "HIERARCHY_CONSTRAINT");
+    const list = parseJson((await runAgt(["list"], dir)).stdout);
+    expect(list.map((issue: { id: string }) => issue.id).sort()).toEqual(
+      [gpId, parentId, childId].sort(),
+    );
   });
 
-  test("after cascade delete, children are gone from list", async () => {
+  test("rejected parent deletion leaves children in the list", async () => {
     const parentId = extractId(await runAgt(["create", "Parent"], dir));
     extractId(await runAgt(["create", "Child", "--parentId", parentId], dir));
 
-    await runAgt(["delete", parentId], dir);
+    const result = await runAgt(["delete", parentId], dir);
+    assertError(result, "HIERARCHY_CONSTRAINT");
 
     const list = parseJson((await runAgt(["list"], dir)).stdout);
-    expect(list).toHaveLength(0);
+    expect(list).toHaveLength(2);
   });
 
   test("deleting a child does not delete the parent", async () => {
     const parentId = extractId(await runAgt(["create", "Parent"], dir));
-    const childId = extractId(
-      await runAgt(["create", "Child", "--parentId", parentId], dir),
-    );
+    const childId = extractId(await runAgt(["create", "Child", "--parentId", parentId], dir));
 
     const result = await runAgt(["delete", childId], dir);
 
@@ -143,36 +129,36 @@ describe("E2E: delete", () => {
 
   // ─── Blockages cleanup ────────────────────────────────────────────────
 
-  test("delete removes blockages where issue was blocked", async () => {
+  test("rejects deleting an issue referenced as blocked until blockage is removed", async () => {
     const blockedId = extractId(await runAgt(["create", "Blocked"], dir));
     const blockerId = extractId(await runAgt(["create", "Blocker"], dir));
 
     await runAgt(["blockages", "add", blockedId, "--by", blockerId], dir);
 
-    // Delete the blocked issue
-    await runAgt(["delete", blockedId], dir);
+    // Deletion must not silently remove relationships.
+    assertError(await runAgt(["delete", blockedId], dir), "HIERARCHY_CONSTRAINT");
+    await runAgt(["blockages", "delete", blockedId, "--by", blockerId], dir);
+    assertSuccess(await runAgt(["delete", blockedId], dir));
 
-    // Blocker's blocks list should be clean
-    const blockages = parseJson(
-      (await runAgt(["blockages", "list", blockerId], dir)).stdout,
-    );
+    // Blocker's blocks list is clean after the explicit relationship removal.
+    const blockages = parseJson((await runAgt(["blockages", "list", blockerId], dir)).stdout);
     expect(blockages.blocks).toHaveLength(0);
     expect(blockages.blockedBy).toHaveLength(0);
   });
 
-  test("delete removes blockages where issue was a blocker", async () => {
+  test("rejects deleting an issue referenced as blocker until blockage is removed", async () => {
     const blockedId = extractId(await runAgt(["create", "Blocked"], dir));
     const blockerId = extractId(await runAgt(["create", "Blocker"], dir));
 
     await runAgt(["blockages", "add", blockedId, "--by", blockerId], dir);
 
-    // Delete the blocker issue
-    await runAgt(["delete", blockerId], dir);
+    // Deletion must not silently remove relationships.
+    assertError(await runAgt(["delete", blockerId], dir), "HIERARCHY_CONSTRAINT");
+    await runAgt(["blockages", "delete", blockedId, "--by", blockerId], dir);
+    assertSuccess(await runAgt(["delete", blockerId], dir));
 
-    // Blocked issue's blockedBy list should be clean
-    const blockages = parseJson(
-      (await runAgt(["blockages", "list", blockedId], dir)).stdout,
-    );
+    // Blocked issue's blockedBy list is clean after explicit removal.
+    const blockages = parseJson((await runAgt(["blockages", "list", blockedId], dir)).stdout);
     expect(blockages.blockedBy).toHaveLength(0);
     expect(blockages.blocks).toHaveLength(0);
   });
@@ -188,23 +174,16 @@ describe("E2E: delete", () => {
     const issue2Id = extractId(await runAgt(["create", "Issue 2"], dir));
 
     // Mention alice on issue1
-    await runAgt(
-      ["comments", "add", issue1Id, "--content", "@alice please review"],
-      dir,
-    );
+    await runAgt(["comments", "add", issue1Id, "--content", "@alice please review"], dir);
     // Mention alice on issue2 (should survive)
-    await runAgt(
-      ["comments", "add", issue2Id, "--content", "@alice also check this"],
-      dir,
-    );
+    await runAgt(["comments", "add", issue2Id, "--content", "@alice also check this"], dir);
 
     // Delete issue1
     await runAgt(["delete", issue1Id], dir);
 
     // Check alice's mentions — should only have issue2's mention
     const mentions = parseJson(
-      (await runAgt(["mentions", "list", "alice", "--include-reads"], dir))
-        .stdout,
+      (await runAgt(["mentions", "list", "alice", "--include-reads"], dir)).stdout,
     );
     expect(mentions).toHaveLength(1);
     expect(mentions[0].issueId).toBe(issue2Id);
@@ -259,23 +238,19 @@ describe("E2E: delete", () => {
 
   // ─── Edge cases ───────────────────────────────────────────────────────
 
-  test("delete with cascade cleans up all child event files", async () => {
+  test("delete rejection preserves child event files", async () => {
     const parentId = extractId(await runAgt(["create", "Parent"], dir));
-    const childId = extractId(
-      await runAgt(["create", "Child", "--parentId", parentId], dir),
-    );
+    const childId = extractId(await runAgt(["create", "Child", "--parentId", parentId], dir));
 
     // Verify child file exists
     const childView = parseJson((await runAgt(["view", childId], dir)).stdout);
     expect(childView.id).toBe(childId);
 
-    await runAgt(["delete", parentId], dir);
+    const deleteResult = await runAgt(["delete", parentId], dir);
+    assertError(deleteResult, "HIERARCHY_CONSTRAINT");
 
-    // Both issues should be gone from view
-    const viewResult = await runAgt(["view", parentId], dir);
-    assertError(viewResult, "NOT_FOUND");
-
-    const childViewResult = await runAgt(["view", childId], dir);
-    assertError(childViewResult, "NOT_FOUND");
+    // Neither issue is implicitly deleted.
+    expect(parseJson((await runAgt(["view", parentId], dir)).stdout).id).toBe(parentId);
+    expect(parseJson((await runAgt(["view", childId], dir)).stdout).id).toBe(childId);
   });
 });

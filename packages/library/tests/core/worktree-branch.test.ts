@@ -185,13 +185,11 @@ describe("--branch flag worktree validation", () => {
     });
 
     test("slash rejection message mentions slashes", () => {
-      try {
-        normalizeBranchName("feature/test");
-        expect(true).toBe(false); // should not reach here
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        expect((err as AgentrackError).message).toContain("slashes");
-      }
+      const result = normalizeBranchName("feature/test");
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result.result).toBe("INVALID_BRANCH_NAME");
+      expect(result.message).toContain("slashes");
     });
   });
 
@@ -203,12 +201,11 @@ describe("--branch flag worktree validation", () => {
     });
 
     test("empty rejection message mentions empty", () => {
-      try {
-        normalizeBranchName("");
-        expect(true).toBe(false);
-      } catch (err) {
-        expect((err as AgentrackError).message).toContain("empty");
-      }
+      const result = normalizeBranchName("");
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result.result).toBe("INVALID_BRANCH_NAME");
+      expect(result.message).toContain("empty");
     });
   });
 
@@ -285,7 +282,6 @@ describe("--branch flag worktree validation", () => {
 
       // Tracker should still find the data directory
       const tracker = new Tracker(local);
-      await tracker.init();
 
       // Create and retrieve an issue
       const created = await tracker.create({ title: "Backward compat test" });
@@ -336,9 +332,8 @@ describe("--branch flag worktree validation", () => {
       initWorktree(local, opts);
       writeBranchPointer(local, opts.branch);
 
-      // Initialize tracker data in the custom dir
+      // initWorktree already created tracker data in the custom dir.
       const tracker = new Tracker(local);
-      await tracker.init(".testing");
 
       // Create should use resolveTrackerDir which now finds .testing/ via pointer
       const created = await tracker.create({ title: "Pointer discovery test" });
@@ -511,7 +506,6 @@ describe("--branch flag worktree validation", () => {
       writeBranchPointer(local, opts.branch);
 
       const tracker = new Tracker(local);
-      await tracker.init(".testing");
       // Create an issue to generate actual data changes
       await tracker.create({ title: "Test issue for commit" });
       commitWorktreeData(local, "added test issue", opts);
@@ -567,9 +561,8 @@ describe("--branch flag worktree validation", () => {
       // 2. Write pointer file for discovery
       writeBranchPointer(local, opts.branch);
 
-      // 3. Init tracker data
+      // 3. initWorktree already created tracker data
       const tracker = new Tracker(local);
-      await tracker.init(".testing");
 
       // 4. Create an issue
       const created = await tracker.create({ title: "Test issue" });
@@ -598,14 +591,11 @@ describe("--branch flag worktree validation", () => {
       mkdirSync(join(dir, ".testing"));
 
       const opts = normalizeBranchName("testing");
-      try {
-        initWorktree(dir, opts);
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        expect((err as AgentrackError).result).toBe("MIGRATION_REQUIRED");
-        expect((err as AgentrackError).message).toContain(".testing");
-      }
+      const result = initWorktree(dir, opts);
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result.result).toBe("MIGRATION_REQUIRED");
+      expect(result.message).toContain(".testing");
     });
 
     test("throws INVALID_STATE when on the custom branch", () => {
@@ -615,29 +605,22 @@ describe("--branch flag worktree validation", () => {
       execSync("git branch _testing", { cwd: local, stdio: "ignore" });
       execSync("git checkout _testing", { cwd: local, stdio: "ignore" });
 
-      try {
-        initWorktree(local, opts);
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        expect((err as AgentrackError).result).toBe("INVALID_STATE");
-        expect((err as AgentrackError).message).toContain("_testing");
-      } finally {
-        execSync("git checkout main", { cwd: local, stdio: "ignore" });
-      }
+      const result = initWorktree(local, opts);
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result.result).toBe("INVALID_STATE");
+      expect(result.message).toContain("_testing");
+      execSync("git checkout main", { cwd: local, stdio: "ignore" });
     });
 
     test("NOT_A_GIT_REPO error works with custom branch option", () => {
       const dir = createTempDir();
       // Don't init git
       const opts = normalizeBranchName("testing");
-      try {
-        initWorktree(dir, opts);
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        expect((err as AgentrackError).result).toBe("NOT_A_GIT_REPO");
-      }
+      const result = initWorktree(dir, opts);
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result.result).toBe("NOT_A_GIT_REPO");
     });
   });
 

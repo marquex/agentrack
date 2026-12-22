@@ -10,9 +10,10 @@ export type IssueId = string;
 export type CommentId = string;
 
 /**
- * Issue status progression: idea → todo → in-progress → done → closed.
+ * Status names are strings so callers can configure domain-specific values.
+ * Existing default spellings remain available for backward compatibility.
  */
-export type IssueStatus = "idea" | "todo" | "in-progress" | "done" | "closed";
+export type IssueStatus = string;
 
 /**
  * Mutable properties of an issue, reconstructed by replaying events.
@@ -24,6 +25,8 @@ export interface IssueProperties {
   status: IssueStatus;
   assignee: string | null;
   parentId: IssueId | null;
+  /** Optional for compatibility with event histories created before level migration. */
+  level?: number;
   tags: string[];
   priority: 1 | 2 | 3 | 4 | 5;
 }

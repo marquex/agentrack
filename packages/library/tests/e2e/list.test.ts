@@ -44,17 +44,21 @@ describe("E2E: list", () => {
     expect(parsed).toHaveLength(2);
   });
 
-  test("filters by status", async () => {
-    await runAgt(["create", "Open Issue"], dir);
+  test("filters by status category separately from exact status", async () => {
+    await runAgt(["create", "Open Issue", "--status", "todo"], dir);
     await runAgt(["create", "Closed Issue", "--status", "closed"], dir);
 
-    const result = await runAgt(["list", "--status", "open"], dir);
+    const result = await runAgt(["list", "--status-category", "ready"], dir);
 
     expect(result.exitCode).toBe(0);
 
     const parsed = parseJson(result.stdout);
     expect(parsed).toHaveLength(1);
     expect(parsed[0].title).toBe("Open Issue");
+
+    const exact = parseJson((await runAgt(["list", "--status", "closed"], dir)).stdout);
+    expect(exact).toHaveLength(1);
+    expect(exact[0].title).toBe("Closed Issue");
   });
 
   test("empty list returns []", async () => {

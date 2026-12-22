@@ -11,10 +11,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentrackError } from "../../../src/core/errors";
 import { Tracker } from "../../../src/core/tracker";
-import {
-  RESERVED_EVENT_TYPES,
-  isReservedEventType,
-} from "../../../src/types/event";
+
+async function returnedError(result: Promise<unknown>): Promise<AgentrackError> {
+  const value = await result;
+  if (value instanceof AgentrackError) return value;
+  throw new Error("Expected a returned AgentrackError");
+}
+import { RESERVED_EVENT_TYPES, isReservedEventType } from "../../../src/types/event";
 
 describe("Tracker events namespace", () => {
   let testDir: string;
@@ -48,9 +51,10 @@ describe("Tracker events namespace", () => {
 
       expect(Array.isArray(result)).toBe(true);
       if (Array.isArray(result)) {
-        expect(result).toHaveLength(2); // creation + initial update
+        expect(result).toHaveLength(3); // creation + level assignment + initial update
         expect(result[0].type).toBe("creation");
-        expect(result[1].type).toBe("update");
+        expect(result[1].type).toBe("level-assigned");
+        expect(result[2].type).toBe("update");
       }
     });
 
@@ -116,7 +120,7 @@ describe("Tracker events namespace", () => {
     });
 
     test("throws NOT_FOUND for non-existent id", async () => {
-      expect(tracker.eventsList("missing12345")).rejects.toThrow(AgentrackError);
+      expect((await returnedError(tracker.eventsList("missing12345"))).result).toBe("NOT_FOUND");
     });
 
     test("throws ISSUE_MISSING when file is deleted", async () => {
@@ -125,7 +129,7 @@ describe("Tracker events namespace", () => {
 
       unlinkSync(join(testDir, ".agentrack", "issues", `${created.id}.json`));
 
-      expect(tracker.eventsList(created.id)).rejects.toThrow(AgentrackError);
+      expect((await returnedError(tracker.eventsList(created.id))).result).toBe("ISSUE_MISSING");
     });
 
     test("throws NOT_INITIALIZED when no .agentrack/ exists", async () => {
@@ -133,9 +137,7 @@ describe("Tracker events namespace", () => {
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
       try {
-        await expect(uninitTracker.eventsList("abc1234567")).rejects.toThrow(
-          AgentrackError,
-        );
+        expect((await returnedError(uninitTracker.eventsList("abc1234567"))).result).toBe("NOT_INITIALIZED");
       } finally {
         rmSync(uninitDir, { recursive: true, force: true });
       }
@@ -332,19 +334,19 @@ describe("Tracker events namespace", () => {
     test("throws NOT_FOUND for non-existent id", async () => {
       // NOT_FOUND / ISSUE_MISSING surface as thrown errors because they are
       // checked before the validation return-paths.
-      await expect(
-        tracker.eventsAdd("missing12345", { type: "x", content: {} }),
-      ).rejects.toThrow(AgentrackError);
+      expect((await returnedError(tracker.eventsAdd("missing12345", { type: "x", content: {} }))).result).toBe("NOT_FOUND");
     });
 
-    test("throws ISSUE_MISSING when file is deleted", async () => {
+    test("eventsAdd rejects invalid authoritative state when file is deleted", async () => {
       const created = await tracker.create({ title: "Test" });
       if (!("id" in created)) throw new Error("Create failed");
       unlinkSync(join(testDir, ".agentrack", "issues", `${created.id}.json`));
 
-      await expect(
-        tracker.eventsAdd(created.id, { type: "x", content: {} }),
-      ).rejects.toThrow(AgentrackError);
+      expect(await returnedError(tracker.eventsAdd(created.id, { type: "x", content: {} }))).toMatchObject({
+        result: "INVALID_STATE",
+        exitCode: 15,
+        message: expect.stringContaining(`missing issue files for indexed IDs [${created.id}]`),
+      });
     });
 
     test("throws NOT_INITIALIZED when no .agentrack/ exists", async () => {
@@ -352,9 +354,7 @@ describe("Tracker events namespace", () => {
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
       try {
-        await expect(
-          uninitTracker.eventsAdd("abc1234567", { type: "x", content: {} }),
-        ).rejects.toThrow(AgentrackError);
+        expect((await returnedError(uninitTracker.eventsAdd("abc1234567", { type: "x", content: {} }))).result).toBe("NOT_INITIALIZED");
       } finally {
         rmSync(uninitDir, { recursive: true, force: true });
       }
@@ -399,16 +399,17 @@ describe("Tracker events namespace", () => {
       const eventsList = await tracker.eventsList(created.id);
 
       expect(history).toEqual(eventsList);
-      if (Array.isArray(history)) expect(history.length).toBe(3);
+      if (Array.isArray(history)) expect(history.length).toBe(4);
     });
   });
 
   // ─── reserved-type registry helpers ───────────────────────────────
 
   describe("RESERVED_EVENT_TYPES registry", () => {
-    test("contains exactly the 8 agentrack reserved types", () => {
+    test("contains the reserved event types including level migration", () => {
       expect([...RESERVED_EVENT_TYPES]).toEqual([
         "creation",
+        "level-assigned",
         "update",
         "comment",
         "comment-update",
@@ -416,6 +417,8 @@ describe("Tracker events namespace", () => {
         "blockage-added",
         "blockage-resolved",
         "blockage-deleted",
+        "session-reference-added",
+        "session-reference-removed",
       ]);
     });
 
@@ -432,5 +435,4 @@ describe("Tracker events namespace", () => {
       expect(isReservedEventType("creation ")).toBe(false); // trailing space
     });
   });
-
 });

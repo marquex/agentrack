@@ -19,9 +19,8 @@ import {
 import { useCreateIssue } from "@/hooks/use-issues";
 import { useUsers } from "@/hooks/use-users";
 import { Plus } from "lucide-react";
-import type { IssueStatus } from "@/types";
-
-const STATUS_OPTIONS: IssueStatus[] = ["idea", "todo", "in-progress", "done", "closed"];
+import { useIssues } from "@/hooks/use-issues";
+import { issueDepths, levelName, statusesAt, useConfig } from "@/hooks/use-config";
 
 interface CreateIssueDialogProps {
   open: boolean;
@@ -35,7 +34,14 @@ export function CreateIssueDialog({
   defaultParentId,
 }: CreateIssueDialogProps) {
   const { data: users } = useUsers();
+  const configQuery = useConfig();
+  const { data: config } = configQuery;
+  const { data: issues } = useIssues({}, { enabled: open && !!defaultParentId });
   const createIssue = useCreateIssue();
+  const depths = issueDepths(issues ?? []);
+  const level = defaultParentId ? (depths.get(defaultParentId) ?? 0) + 1 : 0;
+  const statuses = statusesAt(config, level);
+  const statusOptions = statuses ? [...statuses.pending, ...statuses.ready, ...statuses.closed] : [];
   const titleInputRef = useRef<HTMLInputElement>(null);
 
   const [title, setTitle] = useState("");
@@ -43,17 +49,19 @@ export function CreateIssueDialog({
   // Default to "todo" so newly-created issues appear in the dashboard's default
   // Open view (todo + in-progress + done). "idea" is hidden by default, which
   // would make every newly-created issue vanish from the dashboard.
-  const [status, setStatus] = useState<IssueStatus>("todo");
+  const [status, setStatus] = useState("todo");
   const [assignee, setAssignee] = useState<string>("__none__");
   const [tags, setTags] = useState("");
   const [priority, setPriority] = useState("3");
   const [errors, setErrors] = useState<{ [key: string]: string }>({});
 
   useEffect(() => {
-    if (open && titleInputRef.current) {
-      titleInputRef.current.focus();
-    }
+    if (open && titleInputRef.current) titleInputRef.current.focus();
   }, [open]);
+
+  useEffect(() => {
+    if (statusOptions.length && !statusOptions.includes(status)) setStatus(statusOptions[0]);
+  }, [level, config, status]);
 
   function resetForm() {
     setTitle("");
@@ -108,7 +116,7 @@ export function CreateIssueDialog({
         },
         onError: (error) => {
           console.error("Failed to create issue:", error);
-          setErrors({ submit: "Failed to create issue. Please try again." });
+          setErrors({ submit: error instanceof Error ? error.message : "Failed to create issue." });
         },
       }
     );
@@ -209,16 +217,16 @@ export function CreateIssueDialog({
               <Select
                 id="status"
                 value={status}
-                onValueChange={(v) => setStatus((v ?? "idea") as IssueStatus)}
-                disabled={createIssue.isPending}
+                onValueChange={(v) => setStatus(v ?? "")}
+                disabled={createIssue.isPending || !statuses}
               >
                 <SelectTrigger className="w-full">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {STATUS_OPTIONS.map((s) => (
+                  {statusOptions.map((s) => (
                     <SelectItem key={s} value={s}>
-                      {s}
+                      {s === "in-progress" ? "In Progress" : s}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -323,10 +331,14 @@ export function CreateIssueDialog({
                 id="parent-hint"
                 className="mt-1 text-xs text-slate-500"
               >
-                This issue is a child of the parent issue
+                This issue is a {levelName(config, level)} under the selected parent
               </p>
             </div>
           )}
+
+          {!config && <p role="alert" className="text-sm text-red-600">{configQuery.isError ? `Unable to load issue configuration: ${configQuery.error.message}` : "Loading issue configuration…"}</p>}
+          {config && !statuses && <p role="alert" className="text-sm text-red-600">No status configuration is available for this hierarchy level.</p>}
+          {errors.submit && <p role="alert" className="text-sm text-red-600">{errors.submit}</p>}
 
           {/* Actions */}
           <div className="flex justify-end gap-2 pt-2">
@@ -340,7 +352,7 @@ export function CreateIssueDialog({
             </Button>
             <Button
               type="submit"
-              disabled={!title.trim() || createIssue.isPending}
+              disabled={!title.trim() || createIssue.isPending || !config || !statuses || !statusOptions.length}
               className="flex items-center gap-2"
             >
               {createIssue.isPending ? (

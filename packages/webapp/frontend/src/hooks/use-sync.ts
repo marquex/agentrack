@@ -1,5 +1,15 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { syncApi } from "@/api/sync";
+
+export const syncStatusQueryKey = ["sync-status"] as const;
+
+/** Reads only locally persisted observations; it never initiates Git sync. */
+export function useSyncStatus() {
+  return useQuery({
+    queryKey: syncStatusQueryKey,
+    queryFn: () => syncApi.status(),
+  });
+}
 
 export function useSyncPush() {
   const queryClient = useQueryClient();
@@ -8,6 +18,10 @@ export function useSyncPush() {
     mutationFn: () => syncApi.push(),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["issues"] });
+      queryClient.invalidateQueries({ queryKey: syncStatusQueryKey });
+    },
+    onError: () => {
+      queryClient.invalidateQueries({ queryKey: syncStatusQueryKey });
     },
   });
 }
@@ -20,6 +34,10 @@ export function useSyncPull() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["issues"] });
       queryClient.invalidateQueries({ queryKey: ["users"] });
+      queryClient.invalidateQueries({ queryKey: syncStatusQueryKey });
+    },
+    onError: () => {
+      queryClient.invalidateQueries({ queryKey: syncStatusQueryKey });
     },
   });
 }

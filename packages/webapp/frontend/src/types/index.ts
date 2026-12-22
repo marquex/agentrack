@@ -2,7 +2,22 @@
  * TypeScript types matching the API shapes.
  */
 
-export type IssueStatus = "idea" | "todo" | "in-progress" | "done" | "closed";
+export type IssueStatus = string;
+
+export type StatusCategory = "pending" | "ready" | "closed";
+
+export interface LevelStatusConfig {
+  pending: string[];
+  ready: string[];
+  closed: string[];
+}
+
+export interface ConfigFile {
+  nestingLevels?: string[];
+  levelStatuses?: LevelStatusConfig[];
+  auth: { mode: "open" | "read-only" | "strict"; defaultUser: string };
+  branch?: string;
+}
 
 /**
  * Status values selectable from the dashboard filter.
@@ -12,21 +27,8 @@ export type IssueStatus = "idea" | "todo" | "in-progress" | "done" | "closed";
  */
 export type DashboardStatus = "open" | "all" | IssueStatus;
 
-export const DASHBOARD_STATUS_VALUES: DashboardStatus[] = [
-  "open",
-  "all",
-  "idea",
-  "todo",
-  "in-progress",
-  "done",
-  "closed",
-];
-
 export function isDashboardStatus(value: string | null): value is DashboardStatus {
-  return (
-    value !== null &&
-    (DASHBOARD_STATUS_VALUES as string[]).includes(value)
-  );
+  return value !== null && value.length > 0;
 }
 
 export interface Issue {
@@ -58,6 +60,7 @@ export interface User {
 
 export interface IssueFilters {
   status?: string;
+  statusCategory?: StatusCategory;
   assignee?: string;
   tags?: string[];
   parentId?: string | null;

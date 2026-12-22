@@ -1,0 +1,16 @@
+{
+	"schemaVersion": 1,
+	"packageVersion": "1.0.0",
+	"agents": [],
+	"files": {
+		".pi/extensions/delegated-agents-widget.ts": "4488e54a7d3128b65bcb4a14f78466a089009226f1637329d3528787cdca85e0",
+		".pi/extensions/delegated-agents/config.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+		".pi/extensions/delegated-agents/manager.mjs": "eb8fccd8afa3b361f0a1f2330b13b23baadbee7484328348b54d84bcea770b40",
+		".pi/extensions/delegated-agents/state.mjs": "8dddb04cd241c0b186fac829d9d5c7cc6d773759194fe7b1d29fe95d3b5478bd",
+		".pi/extensions/delegated-agents/worker.mjs": "2b4f74690ab5fed3357b1b841dc975d0945e7f481f0e152207c957cc18cc6ec5",
+		".pi/extensions/named-agents/THIRD-PARTY-LICENSES.md": "ddfaa333fa2a050e7c74f478824bf03749a900bfe12f1c1e670411a535c5df0c",
+		".pi/extensions/named-agents/index.ts": "f9d7f4f38c5f9a8528cfb50f9f91391a4227762470d8f78e00dad05f23c2ffad",
+		".pi/extensions/named-agents/skills/agent-expertise/SKILL.md": "78bee1df15918bf4bc5e21f8cf27c3d975935a364e9fde699541cfa6cbccfcca",
+		".pi/extensions/named-agents/skills/agent-expertise/yaml-validator.mjs": "60125a7e4730190d2249bf7f2b2342ae997d23fe9d8b024ca753c9fe971a86e6"
+	}
+}

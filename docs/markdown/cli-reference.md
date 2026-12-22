@@ -1,6 +1,6 @@
 # CLI reference
 
-All agentrack CLI commands follow the format `agt <subcommand> [arguments] [flags]`. Commands output JSON to stdout. Errors output JSON to stderr with a non-zero exit code.
+All agentrack CLI commands follow the format `agt <subcommand> [arguments] [flags]`. Commands output JSON to stdout. Errors output JSON to stderr with a non-zero exit code. Removed commands are marked explicitly. Use `agt --help` and `agt <command> --help` as the installed command authority. Status names are configurable; see `agt config` below. User names and tokens support attribution and cooperative access control; they are not a security boundary. Event history and tracker files are ordinary local data that can be edited or rewritten.
 
 ## Table of contents
 
@@ -9,9 +9,9 @@ All agentrack CLI commands follow the format `agt <subcommand> [arguments] [flag
 - [update](#agt-update)
 - [list](#agt-list)
 - [view](#agt-view)
-- [history](#agt-history)
+- [events list](#agt-events-list)
+- [events add](#agt-events-add)
 - [delete](#agt-delete)
-- [next](#agt-next)
 - [comments add](#agt-comments-add)
 - [comments update](#agt-comments-update)
 - [comments delete](#agt-comments-delete)
@@ -31,13 +31,19 @@ All agentrack CLI commands follow the format `agt <subcommand> [arguments] [flag
 - [mentions rebuild](#agt-mentions-rebuild)
 - [push](#agt-push)
 - [pull](#agt-pull)
+- [config](#agt-config)
+- [migrate](#agt-migrate)
+- [roadmaps](#agt-roadmaps)
+- [milestones](#agt-milestones)
+- [sessions](#agt-sessions)
+- [sync-status](#agt-sync-status)
 - [Error codes](#error-codes)
 
 ---
 
 ## `agt init`
 
-Initialize the agentrack tracker in the current directory. Creates the `.agentrack/` directory on the `_agentrack` orphan branch.
+Initialize the agentrack tracker in the current directory. Existing or incomplete destinations are not automatically overwritten. Initialization has a remaining race against external, non-cooperating filesystem/Git processes; it is not a distributed guarantee. See [Migration and compatibility](../migration-guide.md#initialization-and-races).
 
 ```bash
 agt init [--branch <name>]
@@ -65,14 +71,10 @@ agt init --branch _testing
 **Output:**
 
 ```json
-{ "result": "OK", "scenario": "fresh", "path": "/path/to/project" }
+{ "result": "OK", "path": "/path/to/project/.agentrack" }
 ```
 
-If already initialized:
-
-```json
-{ "result": "ALREADY_INITIALIZED", "path": "/path/to/project/.testing" }
-```
+A repeated initialization in a Git repository is rejected and leaves the existing tracker data unchanged; it does not print an `ALREADY_INITIALIZED` success result. Plain-directory initialization can report already initialized through its own result shape.
 
 ### Branch names
 
@@ -92,8 +94,8 @@ The `--branch` flag lets you run multiple independent tracker instances in the s
 When a non-default branch is used, agentrack writes a `.agentrack.json` file at the repository root so it can discover the correct worktree directory. See [Storing issues in git](./storing-issues-in-git.md) for details.
 
 **Notes:**
-- Must be run inside a git repository.
-- Idempotent -- running it again with the same branch won't overwrite existing data.
+- In a Git repository, creates/mounts a worktree; outside Git, initialization uses a plain local tracker directory.
+- A destination that is already initialized is not overwritten; repeated init is not an update or migration operation.
 - Handles two scenarios: creates a new orphan branch (fresh) or fetches an existing one (join). See [Storing issues in git](./storing-issues-in-git.md).
 - Backward compatible -- repos initialized without `--branch` continue to work as before.
 
@@ -120,7 +122,7 @@ agt create <title> [flags]
 | `--description` | string | `""` | Detailed description |
 | `--assignee` | string | `null` | User assigned to the issue |
 | `--tags` | string | `""` | Comma-separated tags |
-| `--status` | string | `"idea"` | Initial status: `idea`, `todo`, `in-progress`, `done`, `closed` |
+| `--status` | string | `"idea"` | Initial exact status name, configured for the issue's level (default: `idea`) |
 | `--priority` | number | `3` | Priority 1 (critical) to 5 (trivial) |
 | `--parentId` | string | `null` | Parent issue ID for hierarchy |
 | `--path` | string | auto | Custom file path for the issue (relative to tracker dir) |
@@ -164,7 +166,7 @@ agt update <issue-id> [flags]
 |------|------|-------------|
 | `--title` | string | New title |
 | `--description` | string | New description |
-| `--status` | string | New status: `idea`, `todo`, `in-progress`, `done`, `closed` |
+| `--status` | string | New exact status name, configured for the issue's level |
 | `--assignee` | string | New assignee (use `null` to clear) |
 | `--tags` | string | New comma-separated tags (replaces existing) |
 | `--priority` | number | New priority 1-5 |
@@ -183,14 +185,13 @@ agt update m1x2k9ab --status in-progress --assignee bob
 ```
 
 **Notes:**
-- Updating status triggers hierarchy constraints. See [Hierarchy and blockages](./hierarchy-and-blockages.md).
-- Setting status to `done` or `closed` auto-resolves any active blockages where this issue is the blocker.
+- An update changes only the named issue. Status changes do not promote parents, cascade to children, or resolve blockages. See [Hierarchy and blockages](./hierarchy-and-blockages.md).
 
 ---
 
 ## `agt list`
 
-List issues with optional filters. Returns items from the index (fast, doesn't read individual issue files).
+List issues with optional filters. Returns items from the index (fast, doesn't read individual issue files); each item includes its relative `path`.
 
 ```bash
 agt list [flags]
@@ -200,7 +201,8 @@ agt list [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--status` | string | Filter by status. Use `"open"` for all non-closed issues. |
+| `--status` | string | Filter by exact configured status name. |
+| `--status-category` | string | Filter by category: `pending`, `ready`, or `closed`. |
 | `--assignee` | string | Filter by assignee |
 | `--tags` | string | Filter by tags (AND match -- issue must have all specified tags) |
 | `--parentId` | string | Filter by parent ID. Use `null` for top-level issues. |
@@ -208,7 +210,7 @@ agt list [flags]
 **Example:**
 
 ```bash
-agt list --status open --assignee alice
+agt list --status-category ready --assignee alice
 ```
 
 **Output:**
@@ -228,8 +230,8 @@ agt list --status open --assignee alice
 ```
 
 **Notes:**
-- Results are sorted by priority ascending, impact score descending, then `createdAt` ascending.
-- The `path` field is intentionally excluded. Use `view` to get full issue details.
+- `--status-category` accepts `pending`, `ready`, or `closed`; it is separate from exact `--status`. Results are sorted by priority ascending, impact score descending, then ID ascending.
+- The `path` field is included in each list item and is relative to the tracker directory. `view` returns the computed issue state, which does not include this file path.
 
 ---
 
@@ -273,60 +275,39 @@ agt view m1x2k9ab
 
 ---
 
-## `agt history`
+## `agt events list`
 
-Show the raw event log for an issue.
+List the raw events currently present for an issue. The optional `--type` flag filters by exact event type.
 
 ```bash
-agt history <issue-id>
+agt events list <issueId> [--type <event-type>]
 ```
 
-**Arguments:**
+The older `agt history` command is not present in the current CLI. Consult `agt events list --help` for the installed options.
 
-| Argument | Required | Description |
-|----------|----------|-------------|
-| `issue-id` | Yes | The ID of the issue |
+---
+
+## `agt events add`
+
+Append a custom event to an issue. The event type must be non-empty and non-reserved; `content` must be a JSON object. Agentrack supplies the timestamp and author.
+
+```bash
+agt events add <issueId> <event-json>
+```
 
 **Example:**
 
 ```bash
-agt history m1x2k9ab
+agt events add m1x2k9ab '{"type":"review-note","content":{"text":"Reviewed"}}'
 ```
 
-**Output:**
-
-```json
-[
-  { "timestamp": "2025-01-15T10:00:00.000Z", "type": "creation", "author": "alice" },
-  {
-    "timestamp": "2025-01-15T10:00:00.000Z",
-    "type": "update",
-    "author": "alice",
-    "content": {
-      "title": "Fix login bug",
-      "description": "SSO login returns 500 error",
-      "status": "todo",
-      "assignee": "alice",
-      "tags": ["bug", "auth"],
-      "priority": 2
-    }
-  },
-  {
-    "timestamp": "2025-01-15T11:00:00.000Z",
-    "type": "update",
-    "author": "alice",
-    "content": { "status": "in-progress" }
-  }
-]
-```
-
-See [The issue object](./issue-object.md) for the event sourcing model.
+The command writes the returned event as JSON. Invalid JSON or an invalid event shape is reported on stderr with a non-zero exit code. This records ordinary editable tracker data, not an immutable audit record.
 
 ---
 
 ## `agt delete`
 
-Hard delete an issue and all its descendants (depth-first, leaves first). Removes the issue from the index, cleans up blockages, mentions, hierarchy references, and deletes the event file from disk.
+Hard delete one issue. Deletion is rejected while children, blockage edges, or milestones reference it; remove those references and reparent or separately delete children first. The event file is removed from disk.
 
 ```bash
 agt delete <issue-id>
@@ -351,11 +332,7 @@ agt delete m1x2k9ab
 { "result": "OK", "deletedIds": ["m1x2k9ab"] }
 ```
 
-When deleting an issue with children, all descendants are deleted first:
-
-```json
-{ "result": "OK", "deletedIds": ["m3a4b5c6", "m2d3e4f5", "m1x2k9ab"] }
-```
+A deletion request for an issue referenced by children, blockage edges, or milestones is rejected with `HIERARCHY_CONSTRAINT` and identifies the references to remove. Reparent or separately delete children, remove blockage edges, or unlink/delete referencing milestones before retrying.
 
 If the issue does not exist:
 
@@ -365,58 +342,16 @@ If the issue does not exist:
 
 **Notes:**
 - This is a hard delete — the event file is removed from disk. There is no undo.
-- Cascade: all children are deleted recursively, depth-first (leaves before parents).
-- The `deletedIds` array lists children first, target last.
-- All blockages involving the deleted issues (as blocker or blocked) are removed from the dependency index.
-- All mentions referencing the deleted issues are removed from the mentions index.
+- Deletion is rejected if the issue has children, blockage references, or milestone references. Remove those references explicitly first; children must be reparented or deleted individually.
+- On success, `deletedIds` contains only the deleted issue ID. Its event file and mentions are removed; the hierarchy and dependency indexes are updated.
 - Works on issues in any status, including `closed`.
 - Requires write authentication.
 
 ---
 
-## `agt next`
+## Removed: `agt next`
 
-Recommend the next issue for a given user. Returns the highest-priority, unblocked issue assigned to that user, sorted by impact score and creation date.
-
-```bash
-agt next <user>
-```
-
-**Arguments:**
-
-| Argument | Required | Description |
-|----------|----------|-------------|
-| `user` | Yes | The assignee name to find the next issue for |
-
-**Example:**
-
-```bash
-agt next alice
-```
-
-**Output:**
-
-```json
-{
-  "id": "m1x2k9ab",
-  "title": "Fix login bug",
-  "description": "SSO login returns 500 error",
-  "status": "todo",
-  "assignee": "alice",
-  "tags": ["bug", "auth"],
-  "parentId": null,
-  "priority": 2,
-  "createdAt": "2025-01-15T10:00:00.000Z",
-  "createdBy": "alice",
-  "updatedAt": "2025-01-15T10:00:00.000Z"
-}
-```
-
-If no issues are available:
-
-```json
-{ "result": "NO_ISSUES_AVAILABLE", "message": "No unblocked issues found for alice" }
-```
+`agt next` is not present in the current CLI. Existing scripts must choose work using list filters and implement any recommendation/ranking policy themselves. See [Migration and compatibility](../migration-guide.md#next-has-been-removed) and consult `agt --help` for current commands.
 
 ---
 
@@ -645,7 +580,7 @@ agt blockages delete feature-x --by wrong-id
 
 **Notes:**
 - Unlike resolve, delete removes the entry entirely from the index.
-- A `blockage-deleted` event is still appended to the blocked issue for auditability.
+- A `blockage-deleted` event is appended to the blocked issue's event file (which is ordinary editable local data, not a tamper-proof audit log).
 
 ---
 
@@ -1000,7 +935,7 @@ agt mentions rebuild
 
 ## `agt push`
 
-Stage all changes in `.agentrack/`, auto-commit, and push to the remote `_agentrack` branch.
+Stage tracker changes, commit locally, and attempt to push to the configured remote branch. A successful local write or commit is not itself proof of publication; inspect the returned `published`/observation fields or run `agt sync-status`.
 
 ```bash
 agt push [--message <text>]
@@ -1016,10 +951,11 @@ agt push [--message <text>]
 
 ```bash
 agt push
-# { "result": "OK", "synced": true, "commitCount": 1 }
+# Example success shape; publication outcome is reported separately.
+# { "result": "OK", "synced": true, "commitCount": 1, "localCommit": "...", "published": true }
 
 agt push --message "Reviewed all open issues"
-# { "result": "OK", "synced": true, "commitCount": 1 }
+# { "result": "OK", "synced": true, "commitCount": 1, "localCommit": "...", "published": true }
 
 agt push
 # { "result": "OK", "synced": false, "message": "No changes to sync" }
@@ -1057,6 +993,72 @@ Or if already up to date:
 
 ---
 
+## `agt config`
+
+`agt config view` prints current configuration. `agt config update --json '<object>'` updates `nestingLevels` and/or `levelStatuses`; it does not accept auth or branch settings. Existing issues must remain valid under a proposed change. Status values are exact, case-sensitive names; categories (`pending`, `ready`, `closed`) are filters/classifications, not status values. Configure one `levelStatuses` entry when nesting levels are unnamed, or one entry per named level.
+
+```bash
+agt config view
+agt config update --json '{"nestingLevels":["epic","task"],"levelStatuses":[{"pending":["idea"],"ready":["todo","in-progress","done"],"closed":["closed"]},{"pending":["idea"],"ready":["todo","in-progress","done"],"closed":["closed"]}]}'
+agt list --status-category ready
+```
+
+---
+
+## `agt migrate`
+
+Validate legacy tracker data without applying changes. `--apply` applies a valid migration after creating a verified local backup. Migration is not required for fresh initialization. See the [migration guide](../migration-guide.md#legacy-tracker-migration) for recovery limitations; there is no CLI rollback command.
+
+```bash
+agt migrate [--apply]
+```
+
+---
+
+## `agt roadmaps`
+
+Manage roadmaps. Create and update require a title; deletion is explicit and succeeds only for an empty roadmap.
+
+```bash
+agt roadmaps create --title <title>
+agt roadmaps list
+agt roadmaps view <roadmapId>
+agt roadmaps update <roadmapId> --title <title>
+agt roadmaps delete <roadmapId>
+```
+
+---
+
+## `agt milestones`
+
+Create and update milestones, optionally linking a trigger issue. Use the literal `null` to clear nullable date, trigger, or assignee fields on update. `list` can be filtered by roadmap; `remaining-work` reports work associated with a milestone.
+
+```bash
+agt milestones create --title <title> --roadmap-id <id> [--description <text>] \
+  [--target-completion-date <YYYY-MM-DD|null>] [--trigger-issue-id <id|null>] [--assignee <name|null>]
+agt milestones list [--roadmap-id <id>]
+agt milestones view <milestoneId>
+agt milestones update <milestoneId> [--title <title>] [--description <text>] \
+  [--roadmap-id <id>] [--target-completion-date <date|null>] \
+  [--trigger-issue-id <id|null>] [--assignee <name|null>]
+agt milestones delete <milestoneId>
+agt milestones remaining-work <milestoneId>
+```
+
+`update` requires at least one field. An issue cannot be deleted while a milestone references it as a trigger; clear or change the trigger first.
+
+---
+
+## `agt sessions`
+
+`agt sessions add <issueId>` requires `--provider` and `--external-session-id`, with optional `--uri` / `--description`; `list <issueId>` and `remove <issueId> <referenceId>` manage references. URIs are never fetched. Values are tracker data and may be pushed; removal does not erase the original add event.
+
+---
+
+## `agt sync-status`
+
+`agt sync-status` displays locally recorded pull/push evidence and performs no network access. Its freshness value is always `unknown`; it is not a remote freshness check. A push without a configured remote can commit locally and report `published: false`; `synced` alone does not mean published.
+
 ## Error codes
 
 ### Global errors
@@ -1065,11 +1067,12 @@ Or if already up to date:
 |------|---------|
 | `NOT_INITIALIZED` | No `.agentrack/` directory found. Run `agt init`. |
 | `NOT_A_GIT_REPO` | Current directory is not inside a git repository. |
-| `MIGRATION_REQUIRED` | `.agentrack/` exists but is not a git worktree. Remove it and re-run `agt init`. |
+| `MIGRATION_REQUIRED` | The target tracker path already exists but is not a git worktree. `agt init` does not migrate its contents; inspect or back up the directory before deciding whether to remove it and retry. |
 | `INVALID_STATE` | Invalid state for the operation (e.g., currently on the `_agentrack` branch). |
 | `INVALID_BRANCH_NAME` | The `--branch` value is empty, contains slashes, or has invalid characters. |
 | `PUSH_FAILED` | `agt push` failed. Error message includes git output. |
 | `PULL_FAILED` | `agt pull` failed. Error message includes git output. |
+| `COMMIT_OUTCOME_UNKNOWN` | A transaction's commit decision is durable or may have been published, but recovery did not finish. **Do not retry.** The message includes the transaction ID, but not the journal path; preserve local transaction artifacts and recover/inspect under the local tracker lock. Recovery may later finish the local write; no rollback occurs after the commit decision. See [Unknown commit outcome and local recovery](../migration-guide.md#unknown-commit-outcome-and-local-recovery).
 | `TOKEN_REQUIRED` | A token is required by the current auth mode but none was provided. |
 | `INVALID_TOKEN` | The provided token doesn't match any registered user. |
 | `DEFAULT_USER_MISSING` | Auth mode is `open` but no `defaultUser` is configured. |

@@ -1,7 +1,7 @@
 {
   "name": "agentrack",
   "version": "0.1.0",
-  "description": "Issue tracker designed for AI agents — file-backed, event-sourced, git-friendly",
+  "description": "Local-first library for organizing project work — file-backed, event-based, Git-friendly",
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",

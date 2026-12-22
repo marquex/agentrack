@@ -1,3 +1,7 @@
+export type { RoadmapRecord, MilestoneRecord, MilestoneCreateInput, MilestoneUpdateInput, RemainingWorkResult } from "../core/roadmaps";
+export type { SessionReference, SessionReferenceInput } from "../core/session-references";
+export type { SyncStatus, SyncOperationEvidence, SyncRecordInput, SyncOutcome, RemoteObservation } from "../core/sync-status";
+
 // Issue-related types
 
 // API types
@@ -16,6 +20,8 @@ export type {
   CommentsListResult,
   CommentUpdateParams,
   CommentUpdateResult,
+  ConfigurationUpdateResult,
+  ConfigurationViewResult,
   CreateParams,
   CreateResult,
   EventsAddParams,
@@ -33,7 +39,6 @@ export type {
   MentionsRebuildResult,
   MentionsUnreadResult,
   MentionsViewResult,
-  NextResult,
   UpdateParams,
   UpdateResult,
   UsersListResult,
@@ -47,7 +52,7 @@ export type {
   WorktreeSyncResult,
 } from "./api";
 // Config types
-export type { ConfigFile } from "./config";
+export type { ConfigFile, LevelStatusConfig, StatusCategory } from "./config";
 // Dependency types
 export type { BlockageEntry, BlockageInfo, DependenciesFile } from "./dependency";
 // Mention types
@@ -64,6 +69,7 @@ export type {
   CreationEvent,
   CustomEvent,
   Event,
+  LevelAssignedEvent,
   ReservedEventType,
   UpdateEvent,
 } from "./event";
@@ -73,6 +79,7 @@ export {
   isCommentEvent,
   isCommentUpdateEvent,
   isCreationEvent,
+  isLevelAssignedEvent,
   isReservedEventType,
   isUpdateEvent,
 } from "./event";

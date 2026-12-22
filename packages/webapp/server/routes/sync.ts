@@ -1,28 +1,32 @@
-import { Hono } from "hono";
-import { pushWorktree, pullWorktree } from "agentrack";
+import { Hono, type Context } from "hono";
+import { pullWorktree, pushWorktree, resolveWorktreeOptions, SyncStatusStore } from "agentrack";
+import { errorResponse, isAgentrackError, resultResponse } from "../utils/responses.js";
+import { cwd } from "../utils/tracker.js";
 
-const cwd = process.env.AGENTRACK_CWD || process.cwd();
-
-const sync = new Hono();
-
-// POST /api/sync/push — push local changes to remote
-sync.post("/push", async (c) => {
-  try {
-    const result = await pushWorktree(cwd);
-    return c.json(result);
-  } catch (err) {
-    throw err;
+/** Preserve persistence diagnostics that accompany sync operation outcomes. */
+export function syncResultResponse<T>(c: Context, result: T) {
+  if (isAgentrackError(result)) {
+    const observationError = "observationError" in result && typeof result.observationError === "string"
+      ? result.observationError
+      : undefined;
+    return errorResponse(c, result, observationError ? { observationError } : {});
   }
-});
+  return resultResponse(c, result);
+}
 
-// POST /api/sync/pull — pull remote changes
-sync.post("/pull", async (c) => {
-  try {
-    const result = await pullWorktree(cwd);
-    return c.json(result);
-  } catch (err) {
-    throw err;
-  }
-});
+/** Build sync routes around the configured cwd; status reads remain local-only. */
+export function createSyncRoutes(syncCwd = cwd) {
+  const sync = new Hono();
+  sync.get("/status", async (c) => {
+    const options = resolveWorktreeOptions(syncCwd);
+    if (isAgentrackError(options)) return resultResponse(c, options);
+    // SyncStatusStore.read returns either local evidence or AgentrackError. Do
+    // not serialize a returned error as an HTTP 200 status document.
+    return resultResponse(c, await new SyncStatusStore(syncCwd, options.branch).read());
+  });
+  sync.post("/push", async (c) => syncResultResponse(c, await pushWorktree(syncCwd)));
+  sync.post("/pull", async (c) => syncResultResponse(c, await pullWorktree(syncCwd)));
+  return sync;
+}
 
-export default sync;
+export default createSyncRoutes();

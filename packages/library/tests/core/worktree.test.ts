@@ -24,9 +24,15 @@ import {
   isWorktreeInitialized,
   pullWorktree,
   pushWorktree,
+  finalizeSuccessfulPull,
 } from '../../src/core/worktree';
 import { AgentrackError } from '../../src/core/errors';
 import { Tracker } from '../../src/core/tracker';
+import { SyncStatusStore } from '../../src/core/sync-status';
+
+function assertSuccess<T>(result: T | AgentrackError): asserts result is T {
+  if (result instanceof AgentrackError) throw result;
+}
 
 describe('worktree', () => {
   const tmpDirs: string[] = [];
@@ -260,52 +266,47 @@ describe('worktree', () => {
   });
 
   describe('initWorktree: error paths (AC4)', () => {
-    test('throws NOT_A_GIT_REPO when not in a git repository', () => {
+    test('returns NOT_A_GIT_REPO when not in a git repository', () => {
       const dir = createTempDir();
-      try { initWorktree(dir); expect(true).toBe(false); } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe('NOT_A_GIT_REPO');
-        expect(e.message).toBe('Not inside a git repository');
-        expect(e.exitCode).toBe(13);
-      }
+      const e = initWorktree(dir);
+      expect(e).toBeInstanceOf(AgentrackError);
+      if (!(e instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(e.result).toBe('NOT_A_GIT_REPO');
+      expect(e.message).toBe('Not inside a git repository');
+      expect(e.exitCode).toBe(13);
     });
-    test('throws MIGRATION_REQUIRED when .agentrack is a regular directory', () => {
+    test('returns MIGRATION_REQUIRED when .agentrack is a regular directory', () => {
       const dir = createTempDir();
       createGitRepo(dir);
       mkdirSync(join(dir, WORKTREE_DIR));
-      try { initWorktree(dir); expect(true).toBe(false); } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe('MIGRATION_REQUIRED');
-        expect(e.message).toContain('not a git worktree');
-        expect(e.exitCode).toBe(14);
-      }
+      const e = initWorktree(dir);
+      expect(e).toBeInstanceOf(AgentrackError);
+      if (!(e instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(e.result).toBe('MIGRATION_REQUIRED');
+      expect(e.message).toContain('not a git worktree');
+      expect(e.exitCode).toBe(14);
     });
-    test('throws MIGRATION_REQUIRED when .agentrack is a file', () => {
+    test('returns MIGRATION_REQUIRED when .agentrack is a file', () => {
       const dir = createTempDir();
       createGitRepo(dir);
       writeFileSync(join(dir, WORKTREE_DIR), 'not a directory');
-      try { initWorktree(dir); expect(true).toBe(false); } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe('MIGRATION_REQUIRED');
-        expect(e.exitCode).toBe(14);
-      }
+      const e = initWorktree(dir);
+      expect(e).toBeInstanceOf(AgentrackError);
+      if (!(e instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(e.result).toBe('MIGRATION_REQUIRED');
+      expect(e.exitCode).toBe(14);
     });
-    test('throws INVALID_STATE when on _agentrack branch', () => {
+    test('returns INVALID_STATE when on _agentrack branch', () => {
       const { local } = createGitRepoWithRemote();
       execSync('git branch ' + WORKTREE_BRANCH, { cwd: local, stdio: 'ignore' });
       execSync('git checkout ' + WORKTREE_BRANCH, { cwd: local, stdio: 'ignore' });
-      try { initWorktree(local); expect(true).toBe(false); } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe('INVALID_STATE');
-        expect(e.message).toContain('currently on the _agentrack branch');
-        expect(e.exitCode).toBe(15);
-      } finally {
-        execSync('git checkout main', { cwd: local, stdio: 'ignore' });
-      }
+      const e = initWorktree(local);
+      expect(e).toBeInstanceOf(AgentrackError);
+      if (!(e instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(e.result).toBe('INVALID_STATE');
+      expect(e.message).toContain('currently on the _agentrack branch');
+      expect(e.exitCode).toBe(15);
+      execSync('git checkout main', { cwd: local, stdio: 'ignore' });
     });
   });
 
@@ -315,8 +316,11 @@ describe('worktree', () => {
       initWorktree(local);
       writeFileSync(join(local, WORKTREE_DIR, 'test.txt'), 'hello');
       const result = pushWorktree(local);
+      assertSuccess(result);
       expect(result.synced).toBe(true);
       expect(result.commitCount).toBe(1);
+      expect(result.localCommit).toMatch(/^[0-9a-f]{40,64}$/);
+      expect(result.published).toBe(true);
     });
     test('uses custom message when provided', () => {
       const { local } = createGitRepoWithRemote();
@@ -342,8 +346,10 @@ describe('worktree', () => {
       const { local } = createGitRepoWithRemote();
       initWorktree(local);
       const result = pushWorktree(local);
+      assertSuccess(result);
       expect(result.synced).toBe(false);
       expect(result.message).toBe('No changes to sync');
+      expect(result.published).toBe(false);
     });
     test('returns synced true when there are unpushed commits', () => {
       const { local } = createGitRepoWithRemote();
@@ -352,30 +358,30 @@ describe('worktree', () => {
       execSync('git add -A', { cwd: join(local, WORKTREE_DIR), stdio: 'ignore' });
       execSync('git commit -m manual', { cwd: join(local, WORKTREE_DIR), stdio: 'ignore' });
       const result = pushWorktree(local);
+      assertSuccess(result);
       expect(result.synced).toBe(true);
       expect(result.commitCount).toBe(0);
     });
     test('throws NOT_INITIALIZED when no worktree', () => {
       const { local } = createGitRepoWithRemote();
-      try { pushWorktree(local); expect(true).toBe(false); } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe('NOT_INITIALIZED');
-        expect(e.message).toContain('agt init');
-        expect(e.exitCode).toBe(1);
-      }
+      const error = pushWorktree(local);
+      expect(error).toBeInstanceOf(AgentrackError);
+      if (!(error instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(error.result).toBe('NOT_INITIALIZED');
+      expect(error.message).toContain('agt init');
+      expect(error.exitCode).toBe(1);
     });
     test('throws PUSH_FAILED when push fails', () => {
       const { local } = createGitRepoWithRemote();
       initWorktree(local);
       execSync('git remote set-url origin /nonexistent/path.git', { cwd: local, stdio: 'ignore' });
       writeFileSync(join(local, WORKTREE_DIR, 'test.txt'), 'hello');
-      try { pushWorktree(local); expect(true).toBe(false); } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe('PUSH_FAILED');
-        expect(e.exitCode).toBe(16);
-      }
+      const error = pushWorktree(local);
+      expect(error).toBeInstanceOf(AgentrackError);
+      if (!(error instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(error.result).toBe('PUSH_FAILED');
+      expect(error.exitCode).toBe(16);
+      expect(error.message).toMatch(/local commit [0-9a-f]{40,64} remains available/);
     });
   });
 
@@ -394,33 +400,46 @@ describe('worktree', () => {
       execSync('git commit -m remote-update', { cwd: other, stdio: 'ignore' });
       execSync('git push', { cwd: other, stdio: 'ignore' });
       const result = pullWorktree(local);
+      assertSuccess(result);
       expect(result.updated).toBe(true);
+    });
+    test('preserves successful pull when post-pull commit evidence lookup fails', async () => {
+      const worktree = createTempDir();
+      const result = finalizeSuccessfulPull(
+        { trackerPath: worktree }, WORKTREE_BRANCH, 'configured', false,
+        () => { throw new Error('injected rev-parse failure'); },
+      );
+      expect(result.updated).toBe(false);
+      expect(result.warning).toContain('pull succeeded');
+      expect(result.observationError).toBeUndefined();
+      const status = await new SyncStatusStore(worktree, WORKTREE_BRANCH).read();
+      expect(status.pull.lastSuccess?.outcome).toBe('success');
+      expect(status.pull.lastSuccess?.localCommit).toBeUndefined();
     });
     test('returns updated false when already up to date', () => {
       const { local } = createGitRepoWithRemote();
       initWorktree(local);
       const result = pullWorktree(local);
+      assertSuccess(result);
       expect(result.updated).toBe(false);
     });
     test('throws NOT_INITIALIZED when no worktree', () => {
       const { local } = createGitRepoWithRemote();
-      try { pullWorktree(local); expect(true).toBe(false); } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe('NOT_INITIALIZED');
-        expect(e.exitCode).toBe(1);
-      }
+      const error = pullWorktree(local);
+      expect(error).toBeInstanceOf(AgentrackError);
+      if (!(error instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(error.result).toBe('NOT_INITIALIZED');
+      expect(error.exitCode).toBe(1);
     });
     test('throws PULL_FAILED when pull fails', () => {
       const { local } = createGitRepoWithRemote();
       initWorktree(local);
       execSync('git remote set-url origin /nonexistent/path.git', { cwd: local, stdio: 'ignore' });
-      try { pullWorktree(local); expect(true).toBe(false); } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe('PULL_FAILED');
-        expect(e.exitCode).toBe(17);
-      }
+      const error = pullWorktree(local);
+      expect(error).toBeInstanceOf(AgentrackError);
+      if (!(error instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(error.result).toBe('PULL_FAILED');
+      expect(error.exitCode).toBe(17);
     });
   });
 
@@ -428,8 +447,6 @@ describe('worktree', () => {
     async function initWithTracker(): Promise<string> {
       const { local } = createGitRepoWithRemote();
       initWorktree(local);
-      const tracker = new Tracker(local);
-      await tracker.init();
       return local;
     }
     test('tracker.create works after worktree init', async () => {
@@ -584,45 +601,67 @@ describe('worktree', () => {
       initWorktree(local);
       execSync('git remote set-url origin /nonexistent/path.git', { cwd: local, stdio: 'ignore' });
       writeFileSync(join(local, WORKTREE_DIR, 'test.txt'), 'hello');
-      try { pushWorktree(local); } catch (err) {
-        expect((err as AgentrackError).result).toBe('PUSH_FAILED');
-        expect((err as AgentrackError).exitCode).toBe(16);
-      }
+      const error = pushWorktree(local);
+      expect(error).toBeInstanceOf(AgentrackError);
+      if (!(error instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(error.result).toBe('PUSH_FAILED');
+      expect(error.exitCode).toBe(16);
     });
     test('PULL_FAILED exitCode 17', () => {
       const { local } = createGitRepoWithRemote();
       initWorktree(local);
       execSync('git remote set-url origin /nonexistent/path.git', { cwd: local, stdio: 'ignore' });
-      try { pullWorktree(local); } catch (err) {
-        expect((err as AgentrackError).result).toBe('PULL_FAILED');
-        expect((err as AgentrackError).exitCode).toBe(17);
-      }
+      const error = pullWorktree(local);
+      expect(error).toBeInstanceOf(AgentrackError);
+      if (!(error instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(error.result).toBe('PULL_FAILED');
+      expect(error.exitCode).toBe(17);
     });
   });
 
   describe('edge cases', () => {
-    test('initFreshWorktree handles branch already existing locally', () => {
-      const { local } = createGitRepoWithRemote();
-      execSync('git branch ' + WORKTREE_BRANCH, { cwd: local, stdio: 'ignore' });
-      const result = initFreshWorktree(local);
-      expect(result.scenario).toBe('fresh');
-      expect(existsSync(join(local, WORKTREE_DIR))).toBe(true);
+    test('fresh init rejects an existing divergent local tracker branch without changing it or contacting remote', () => {
+      const { local, remote } = createGitRepoWithRemote();
+      execSync('git checkout -b ' + WORKTREE_BRANCH, { cwd: local, stdio: 'ignore' });
+      writeFileSync(join(local, 'local-only.txt'), 'preserve me');
+      execSync('git add local-only.txt && git commit -m local-tracker-data', { cwd: local, stdio: 'ignore' });
+      const branchBefore = execSync('git rev-parse ' + WORKTREE_BRANCH, { cwd: local, encoding: 'utf-8' }).trim();
+      execSync('git checkout main', { cwd: local, stdio: 'ignore' });
+
+      expect(() => initFreshWorktree(local)).toThrow(/already exists.*unchanged/i);
+      expect(execSync('git rev-parse ' + WORKTREE_BRANCH, { cwd: local, encoding: 'utf-8' }).trim()).toBe(branchBefore);
+      expect(() => execSync('git --git-dir=' + remote + ' show-ref --verify refs/heads/' + WORKTREE_BRANCH, { encoding: 'utf-8', stdio: 'ignore' })).toThrow();
+      expect(existsSync(join(local, WORKTREE_DIR))).toBe(false);
+      expect(remote).toBeTruthy();
     });
-    test('initJoinWorktree handles branch already existing locally', () => {
+    test('join init rejects an existing local branch before fetching or changing its ref', () => {
       const { local } = createGitRepoWithRemote();
       execSync('git branch ' + WORKTREE_BRANCH, { cwd: local, stdio: 'ignore' });
       execSync('git push origin ' + WORKTREE_BRANCH, { cwd: local, stdio: 'ignore' });
-      const result = initJoinWorktree(local);
-      expect(result.scenario).toBe('join');
+      execSync('git checkout ' + WORKTREE_BRANCH, { cwd: local, stdio: 'ignore' });
+      writeFileSync(join(local, 'local-tracker.txt'), 'local commit');
+      execSync('git add local-tracker.txt && git commit -m local-tracker', { cwd: local, stdio: 'ignore' });
+      execSync('git checkout -b temp main', { cwd: local, stdio: 'ignore' });
+      writeFileSync(join(local, 'remote-tracker.txt'), 'new remote commit');
+      execSync('git add remote-tracker.txt && git commit -m remote-tracker', { cwd: local, stdio: 'ignore' });
+      execSync('git push origin HEAD:' + WORKTREE_BRANCH, { cwd: local, stdio: 'ignore' });
+      execSync('git checkout main', { cwd: local, stdio: 'ignore' });
+      const localBefore = execSync('git rev-parse ' + WORKTREE_BRANCH, { cwd: local, encoding: 'utf-8' }).trim();
+      const trackingBefore = execSync('git rev-parse refs/remotes/origin/' + WORKTREE_BRANCH, { cwd: local, encoding: 'utf-8' }).trim();
+
+      expect(() => initJoinWorktree(local)).toThrow(/already exists.*unchanged/i);
+      expect(execSync('git rev-parse ' + WORKTREE_BRANCH, { cwd: local, encoding: 'utf-8' }).trim()).toBe(localBefore);
+      expect(execSync('git rev-parse refs/remotes/origin/' + WORKTREE_BRANCH, { cwd: local, encoding: 'utf-8' }).trim()).toBe(trackingBefore);
+      expect(existsSync(join(local, WORKTREE_DIR))).toBe(false);
     });
     test('push after creating issues works end-to-end', async () => {
       const { local } = createGitRepoWithRemote();
       initWorktree(local);
       const tracker = new Tracker(local);
-      await tracker.init();
       await tracker.create({ title: 'Issue 1' });
       await tracker.create({ title: 'Issue 2' });
       const result = pushWorktree(local);
+      assertSuccess(result);
       expect(result.synced).toBe(true);
       expect(result.commitCount).toBe(1);
     });
@@ -639,6 +678,7 @@ describe('worktree', () => {
       writeFileSync(join(local, WORKTREE_DIR, 'from-first.txt'), 'hello');
       pushWorktree(local);
       const result = pullWorktree(other);
+      assertSuccess(result);
       expect(result.updated).toBe(true);
       expect(existsSync(join(other, WORKTREE_DIR, 'from-first.txt'))).toBe(true);
     });
@@ -732,8 +772,6 @@ describe('worktree', () => {
     test('full init flow: data files are committed on _agentrack branch after worktree init', async () => {
       const { local } = createGitRepoWithRemote();
       initWorktree(local);
-      const tracker = new Tracker(local);
-      await tracker.init();
       commitWorktreeData(local, 'init agentrack data');
       // Verify the committed data on _agentrack branch has initial defaults
       const indexContent = execSync('git show ' + WORKTREE_BRANCH + ':index.json', {
@@ -779,9 +817,14 @@ describe('worktree', () => {
       // Add a broken remote so hasRemote returns true but push fails
       execSync('git remote add origin /nonexistent/path.git', { cwd: dir, stdio: 'ignore' });
       const result = initFreshWorktree(dir);
-      expect(result.scenario).toBe('fresh');
-      expect(existsSync(join(dir, WORKTREE_DIR))).toBe(true);
-      // Branch exists locally even though push failed
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(result.result).toBe('PUSH_FAILED');
+      expect(result.message).toContain('the local branch remains available');
+      expect(result.message).toContain('initialization did not mount a worktree');
+      expect(result.exitCode).toBe(16);
+      expect(existsSync(join(dir, WORKTREE_DIR))).toBe(false);
+      // Local branch is preserved, but failed publication is not reported as success.
       const branches = execSync('git branch --list', { cwd: dir, encoding: 'utf-8' });
       expect(branches).toContain(WORKTREE_BRANCH);
     });
@@ -793,16 +836,12 @@ describe('worktree', () => {
       createGitRepo(dir);
       // Create .agentrack as a regular file to block worktree mount
       writeFileSync(join(dir, WORKTREE_DIR), 'blocking');
-      try {
-        initFreshWorktree(dir);
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe('INVALID_STATE');
-        expect(e.message).toContain('Failed to mount worktree');
-        expect(e.exitCode).toBe(15);
-      }
+      const e = initFreshWorktree(dir);
+      expect(e).toBeInstanceOf(AgentrackError);
+      if (!(e instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(e.result).toBe('INVALID_STATE');
+      expect(e.message).toContain('worktree could not be mounted');
+      expect(e.exitCode).toBe(15);
     });
   });
 
@@ -811,16 +850,12 @@ describe('worktree', () => {
       const { local } = createGitRepoWithRemote();
       // Break remote URL to cause fetch failure
       execSync('git remote set-url origin /nonexistent/path.git', { cwd: local, stdio: 'ignore' });
-      try {
-        initJoinWorktree(local);
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe('INVALID_STATE');
-        expect(e.message).toContain('Failed to fetch remote branch');
-        expect(e.exitCode).toBe(15);
-      }
+      const e = initJoinWorktree(local);
+      expect(e).toBeInstanceOf(AgentrackError);
+      if (!(e instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(e.result).toBe('INVALID_STATE');
+      expect(e.message).toContain('Remote branch fetch failed');
+      expect(e.exitCode).toBe(15);
     });
 
     test('throws INVALID_STATE when worktree add fails', () => {
@@ -828,23 +863,20 @@ describe('worktree', () => {
       // Create remote branch
       execSync('git branch ' + WORKTREE_BRANCH, { cwd: local, stdio: 'ignore' });
       execSync('git push origin ' + WORKTREE_BRANCH, { cwd: local, stdio: 'ignore' });
+      execSync('git branch -D ' + WORKTREE_BRANCH, { cwd: local, stdio: 'ignore' });
       // Block worktree mount with a file
       writeFileSync(join(local, WORKTREE_DIR), 'blocking');
-      try {
-        initJoinWorktree(local);
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe('INVALID_STATE');
-        expect(e.message).toContain('Failed to mount worktree');
-        expect(e.exitCode).toBe(15);
-      }
+      const e = initJoinWorktree(local);
+      expect(e).toBeInstanceOf(AgentrackError);
+      if (!(e instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(e.result).toBe('INVALID_STATE');
+      expect(e.message).toContain('worktree could not be mounted');
+      expect(e.exitCode).toBe(15);
     });
   });
 
   describe('pushWorktree: commit failure', () => {
-    test('throws PUSH_FAILED when git commit fails', () => {
+    test('records failed local commit before remote publication', async () => {
       const { local } = createGitRepoWithRemote();
       initWorktree(local);
       // Create a pre-commit hook that always fails
@@ -854,16 +886,16 @@ describe('worktree', () => {
       execSync('chmod +x ' + join(hooksDir, 'pre-commit'), { stdio: 'ignore' });
       // Add a file to trigger a commit
       writeFileSync(join(local, WORKTREE_DIR, 'test.txt'), 'hello');
-      try {
-        pushWorktree(local);
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe('PUSH_FAILED');
-        expect(e.message).toContain('git commit failed');
-        expect(e.exitCode).toBe(16);
-      }
+      const error = pushWorktree(local);
+      expect(error).toBeInstanceOf(AgentrackError);
+      if (!(error instanceof AgentrackError)) throw new Error('Expected returned AgentrackError');
+      expect(error.result).toBe('PUSH_FAILED');
+      expect(error.message).toContain('Local tracker changes remain staged');
+      expect(error.message).toContain('local commit failed');
+      expect(error.exitCode).toBe(16);
+      const status = await new SyncStatusStore(join(local, WORKTREE_DIR), WORKTREE_BRANCH).read();
+      expect(status.push.lastAttempt?.outcome).toBe('failure');
+      expect(status.push.lastSuccess).toBeUndefined();
     });
   });
 

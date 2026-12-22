@@ -13,7 +13,7 @@ Every test runs against its own **ephemeral directory** created under
 Two test shapes:
 
 - **Type B — tracker operations** (most files: `create`, `update`, `list`,
-  `view`, `history`, `next`, `comments`, `blockages`, `users`, `hierarchy`,
+  `view`, `history`, `comments`, `blockages`, `users`, `hierarchy`,
   `auth`, `lifecycle`, `mentions`, `delete`). One ephemeral directory is shared
   across all tests in a file. The directory is created in `beforeAll`, the
   tracker data files are reset in `beforeEach` (`resetWorktreeData`), and the

@@ -4,7 +4,7 @@ Agentrack supports two mechanisms for organizing and constraining issues: **hier
 
 ## Issue hierarchy
 
-Issues can form a tree structure through the `parentId` property. A parent issue can have multiple children, and children can themselves have children, allowing unlimited nesting depth.
+Issues can form a tree structure through the `parentId` property. A parent issue can have multiple children, and children can themselves have children. Configured nesting levels can impose a maximum depth.
 
 ### Creating parent-child relationships
 
@@ -42,13 +42,15 @@ const { id: taskId } = await tracker.create({
 await tracker.update("ghi789", { parentId: taskId });
 ```
 
-### Detaching from a parent
+### Detaching from a parent and moving issues
 
-To remove an issue from a hierarchy, set `parentId` to null:
+To remove an issue from a hierarchy, set `parentId` to null only when detaching preserves its current level:
 
 ```bash
 agt update ghi789 --parentId null
 ```
+
+Reparenting also must preserve the issue's existing level. Moving beneath a parent at another depth is rejected; descendants are not recursively re-leveled. Plan same-depth moves rather than expecting an implicit subtree move. See the [migration and compatibility guide](../migration-guide.md#statuses-categories-and-nesting-levels).
 
 ### Listing children
 
@@ -71,94 +73,33 @@ The index file maintains a `childrenOf` map for efficient parent-to-children loo
 }
 ```
 
-This map is updated automatically when issues are created, reparented, or deleted.
+This map is updated when issues are created or reparented. Deleting an issue with children is rejected, so reparent or separately delete children before deleting their parent.
 
-## Status constraints
+## Explicit issue mutations
 
-The hierarchy enforces constraints in both directions to keep the tree's lifecycle coherent.
+Hierarchy is structural: each issue has at most one parent, and parent-child links are reflected in the index. Creating an issue or changing its parent does not change the status or other fields of any other issue.
 
-### Upward constraints (children restrict parent)
-
-**A parent cannot be set to `done` or `closed` if it has children that are not `done` or `closed`.** This is a hard block. Marking a parent complete while subtasks remain open is always an error.
+Status updates are explicit and apply only to the issue named in the update. A parent may be set to `done` or `closed` even when its children have other statuses; a child changing status does not promote its parent. Closing a parent does not close its children. Creating a child under, or reparenting a child to, a `closed` parent is allowed.
 
 ```bash
-# Parent has a child in "todo" status
-agt update abc123 --status done
-# Error: parent cannot be done while children are still open
-```
-
-**When a child advances past its parent's status, the parent is automatically promoted.** For example, if a child moves to `in-progress` but the parent is still `todo`, the parent is silently moved to `in-progress` as well.
-
-```bash
-# Parent "abc123" is "todo", child "def456" is "todo"
+# These updates affect only the named issue; neither one changes the other.
 agt update def456 --status in-progress
-# Child moves to in-progress
-# Parent "abc123" is auto-promoted to in-progress
+agt update abc123 --status done
 ```
-
-The auto-promotion event is recorded on the parent with the author `"system"`:
-
-```json
-{
-  "timestamp": "2025-01-15T11:00:00.000Z",
-  "type": "update",
-  "author": "system",
-  "content": {
-    "status": "in-progress",
-    "reason": "auto-promoted: child def456 moved to in-progress"
-  }
-}
-```
-
-### Downward constraints (parent restricts children)
-
-**Children cannot be created under or reparented to a `closed` parent.** A closed issue represents abandoned or fully concluded work. To attach children, the parent must be reopened first.
-
-```bash
-# Parent "abc123" is "closed"
-agt create "New subtask" --parentId abc123
-# Error: cannot create child under a closed parent
-```
-
-**Closing a parent automatically closes all `done` children.** When a parent is moved to `closed`, any children in `done` status are automatically moved to `closed`. This cascades through the entire subtree -- if a `done` child has `done` grandchildren, they are all closed.
-
-Children that are not in `done` or `closed` status **block** the operation entirely. The parent cannot be closed until those children are completed or closed individually.
-
-### Allowed transitions
-
-These are allowed without restriction:
-
-- **Creating children under a parent in `idea` status.** While the parent represents uncommitted work, exploratory subtasks are legitimate.
-- **Creating children under a parent in `done` status.** Follow-up subtasks discovered after completion are common. The upward constraint will prevent the parent from staying `done` once the new child exists in an open state.
 
 ### Example: Epic with stories
 
 ```bash
-# Create the epic
 agt create "Search feature" --status todo
 # { "id": "epic1" }
-
-# Create stories
-agt create "Design search API" --status todo --parentId epic1 --priority 1
-agt create "Implement search indexing" --status todo --parentId epic1 --priority 2
-agt create "Build search UI" --status idea --parentId epic1 --priority 3
-
-# Start working on the first story
+agt create "Design search API" --status todo --parentId epic1
 agt update story1id --status in-progress
-# epic1 is auto-promoted to in-progress
-
-# Complete the first story
-agt update story1id --status done
-
-# Complete the epic -- only allowed when all children are done/closed
-agt update story2id --status done
-agt update story3id --status done
-agt update epic1 --status done
+# Only story1id changes status; epic1 remains todo.
 ```
 
 ## Blockages
 
-Blockages model dependencies between issues: an issue can be **blocked by** one or more other issues. A blocked issue should not be worked on until its blockers are resolved.
+Blockages record dependencies between issues: an issue can be **blocked by** one or more other issues. They do not prevent an issue from being manually updated or worked on. The removed `agt next` command is not available to automatically screen blocked issues.
 
 ### Adding a blockage
 
@@ -263,7 +204,7 @@ Remove a blockage entirely (use when it was added by mistake):
 agt blockages delete feature-x --by wrong-id
 ```
 
-Unlike resolving, deleting removes the entry from the index entirely. A `blockage-deleted` event is still appended to the blocked issue's event log for auditability.
+Unlike resolving, deleting removes the entry from the index entirely. A `blockage-deleted` event is appended to the blocked issue's event file; event files are ordinary local data, not tamper-proof audit logs.
 
 ### Blockage lifecycle
 
@@ -278,15 +219,9 @@ added (active) --> resolved
 | Resolve | Changes status to `resolved` (keeps entry) | `blockage-resolved` event on blocked issue |
 | Delete | Removes entry entirely | `blockage-deleted` event on blocked issue |
 
-### Automatic resolution
+### Explicit blockage resolution
 
-When an issue transitions to `done` or `closed` status, any `active` blockages where that issue is the blocker are automatically resolved:
-
-1. The system looks up `blocks[issueId]` for all active entries.
-2. For each entry, the status changes to `resolved` in both `blockedBy` and `blocks`.
-3. A `blockage-resolved` event is appended to each previously-blocked issue.
-
-This means completing a blocker automatically unblocks its dependents without manual intervention.
+Changing an issue's status to `done` or `closed` does not resolve any blockage. Use `agt blockages resolve` (or `tracker.blockagesResolve`) to resolve a dependency explicitly. Active blockages remain active until resolved or deleted.
 
 ### Cycle detection
 
@@ -306,7 +241,7 @@ The default sort order for listing issues:
 2. **Impact score descending** (most unblocking first)
 3. **`createdAt` ascending** (oldest first)
 
-This ensures that agents picking up the "next issue to work on" naturally gravitate toward high-impact, high-priority work.
+The list ordering can help consumers compare impact and priority, but current Agentrack does not implement a `next` recommendation or assignment policy.
 
 ### Example: Feature blocked by infrastructure
 
@@ -326,13 +261,13 @@ agt blockages add feat1 --by infra1
 agt blockages list feat1
 # { "blockedBy": [{ "blockerId": "infra1", "status": "active" }], "blocks": [] }
 
-# Complete the infrastructure task
+# Completing the infrastructure task does not change the blockage.
 agt update infra1 --status done
-# The blockage on feat1 is automatically resolved
-
-# Verify
 agt blockages list feat1
-# { "blockedBy": [{ "blockerId": "infra1", "status": "resolved" }], "blocks": [] }
+# { "blockedBy": [{ "blockerId": "infra1", "status": "active" }], "blocks": [] }
+
+# Resolve it explicitly when appropriate.
+agt blockages resolve feat1 --by infra1
 ```
 
 ## See also

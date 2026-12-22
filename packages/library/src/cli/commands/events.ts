@@ -12,8 +12,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 /**
  * Handler for the `agt events list <issueId>` command.
  *
- * Returns the issue's raw events. When `--type` is provided, the result is
- * filtered to events whose `type` matches exactly.
+ * Returns the issue's raw events, including its initial `level-assigned` event
+ * when present. Parent updates are recorded as ordinary issue updates: reparenting
+ * preserves depth, so it emits no level-change event. When `--type` is provided,
+ * results are filtered to events whose `type` matches exactly.
  */
 export async function eventsListAction(
   issueId: string,

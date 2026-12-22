@@ -26,9 +26,12 @@ export function useIssueFilters() {
     : "open";
   const assignee = searchParams.get("assignee") ?? undefined;
   const search = searchParams.get("search") ?? undefined;
+  const categoryParam = searchParams.get("statusCategory");
+  const statusCategory = categoryParam === "pending" || categoryParam === "ready" || categoryParam === "closed" ? categoryParam : undefined;
 
   const filters: Filters = {
     status,
+    statusCategory,
     assignee,
     search,
   };
@@ -42,7 +45,7 @@ export function useIssueFilters() {
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
-          for (const key of ["status", "assignee", "search"] as const) {
+          for (const key of ["status", "statusCategory", "assignee", "search"] as const) {
             const value = partial[key];
             if (value === undefined || value === "") {
               next.delete(key);

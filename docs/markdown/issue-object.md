@@ -1,6 +1,6 @@
 # The issue object
 
-An issue in agentrack is a set of properties that describe a unit of work, plus an append-only event log that records every change. The current state of an issue is computed by replaying its events from beginning to end.
+An issue in agentrack is a set of properties that describe a unit of work, plus an event log used to compute its current state. Events are normally appended, but tracker files can be edited or deleted; the log is not tamper-proof.
 
 ## Properties
 
@@ -9,7 +9,7 @@ An issue in agentrack is a set of properties that describe a unit of work, plus 
 | `id` | string | auto-generated | A unique 10-character identifier, time-sortable and random |
 | `title` | string | required | Short description of the issue |
 | `description` | string | `""` | Detailed description, supports any text |
-| `status` | string | `"idea"` | Current position in the lifecycle (see below) |
+| `status` | string | configured default (currently `idea`) | Exact configured status name for the issue's level (see below) |
 | `assignee` | string \| null | `null` | User or agent assigned to work on the issue |
 | `parentId` | string \| null | `null` | ID of the parent issue for hierarchy (see [Hierarchy and blockages](./hierarchy-and-blockages.md)) |
 | `tags` | string[] | `[]` | Arbitrary labels for categorization and filtering |
@@ -50,43 +50,19 @@ This produces IDs like `m1x2k9ab3c` that are:
 
 ## Status lifecycle
 
-Issues progress through five statuses in order:
+Status names are configurable per nesting level and assigned to one of three categories: `pending`, `ready`, or `closed`. The default configuration uses `idea` (pending), `todo`, `in-progress`, and `done` (ready), and `closed` (closed). Categories classify statuses; they do not enforce ordered transitions. See the [migration and compatibility guide](../migration-guide.md) for configuration and migration notes.
 
-```
-idea --> todo --> in-progress --> done --> closed
-```
+### Status updates and hierarchy
 
-| Status | Meaning |
-|--------|---------|
-| `idea` | A thought or proposal. Not yet committed to. |
-| `todo` | Accepted and planned. Ready to be picked up. |
-| `in-progress` | Someone is actively working on it. |
-| `done` | The work is complete. Awaiting review or verification. |
-| `closed` | Final state. The issue is resolved, abandoned, or no longer relevant. |
+A status update changes only the issue named in the update. A parent may be set to any status regardless of child statuses; changing a child does not promote its parent, and closing a parent does not close its children. See [Hierarchy and blockages](./hierarchy-and-blockages.md).
 
-### Status constraints
+### Status filters
 
-The lifecycle is not freely reversible. When an issue has children or is involved in a hierarchy, additional rules apply:
-
-- A parent cannot be set to `done` or `closed` if it has children that are not `done` or `closed`.
-- When a child advances past its parent's status, the parent is automatically promoted.
-- Closing a parent automatically closes all `done` children.
-
-See [Hierarchy and blockages](./hierarchy-and-blockages.md) for the full hierarchy rules.
-
-### The `open` filter
-
-When listing issues, `--status open` is a special filter that matches all statuses except `closed`:
-
-```bash
-agt list --status open
-```
-
-This returns issues in `idea`, `todo`, `in-progress`, or `done` status.
+`--status` matches an exact configured status name. `--status-category` matches `pending`, `ready`, or `closed`; these filters are distinct. There is no special `open` filter.
 
 ## Event sourcing model
 
-Agentrack uses an event sourcing architecture. Instead of storing the current state of an issue, it stores a sequence of immutable events. The current state is computed by replaying the events in order.
+Agentrack uses an event-sourcing architecture. Instead of storing the current state of an issue, it stores events and computes state by replaying them in order. Mutations normally append events, but event files are ordinary local files: they can be changed or removed, and issue deletion hard-deletes the file. This is not a tamper-proof audit log.
 
 ### Event structure
 
@@ -124,9 +100,9 @@ When you run `agt view <id>`, agentrack:
 4. Returns the final computed state.
 
 This means:
-- **No data is ever overwritten.** Every change is preserved.
-- **You can always see what happened.** `agt history <id>` shows the full event log.
-- **The event log is the source of truth.** The index file and computed state are derived.
+- `agt events list <id>` shows the events currently present in that issue's event file.
+- The event log is used to compute issue state; the index is a derived lookup structure.
+- History can be altered or removed by someone with filesystem access, and is not guaranteed immutable.
 
 ### Example event log
 
@@ -197,3 +173,4 @@ Running `agt view <id>` on the above event log would return:
 - [CLI reference](./cli-reference.md) -- Commands for creating, viewing, and updating issues
 - [JavaScript reference](./javascript-reference.md) -- Tracker methods and types
 - [Storing issues in git](./storing-issues-in-git.md) -- How event files are persisted on the git branch
+- [Migration and compatibility guide](../migration-guide.md) -- Status configuration, API errors, and operational limits

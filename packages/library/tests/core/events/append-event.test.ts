@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendEvent } from "../../../src/core/events";
@@ -83,6 +83,38 @@ describe("Event Engine", () => {
 
       const contents = JSON.parse(readFileSync(filePath, "utf-8"));
       expect(contents).toHaveLength(2);
+    });
+
+    test("rejects malformed history without overwriting it", async () => {
+      const filePath = join(testDir, "test-issue.json");
+      const malformed = "not valid json {{{";
+      writeFileSync(filePath, malformed, "utf-8");
+
+      await expect(
+        appendEvent(filePath, {
+          type: "creation",
+          timestamp: "2026-01-01T00:00:00.000Z",
+          author: "alice",
+        }),
+      ).rejects.toThrow();
+
+      expect(readFileSync(filePath, "utf-8")).toBe(malformed);
+    });
+
+    test("rejects event history read I/O errors without replacing the path", async () => {
+      const filePath = join(testDir, "event-directory");
+      mkdirSync(filePath);
+
+      await expect(
+        appendEvent(filePath, {
+          type: "creation",
+          timestamp: "2026-01-01T00:00:00.000Z",
+          author: "alice",
+        }),
+      ).rejects.toThrow();
+
+      expect(existsSync(filePath)).toBe(true);
+      expect(statSync(filePath).isDirectory()).toBe(true);
     });
   });
 });

@@ -62,32 +62,22 @@ describe("E2E: lifecycle", () => {
     );
     assertSuccess(commentResult);
 
-    const comments = parseJson(
-      (await runAgt(["comments", "list", issueId], dir)).stdout,
-    );
+    const comments = parseJson((await runAgt(["comments", "list", issueId], dir)).stdout);
     expect(comments).toHaveLength(1);
     expect(comments[0].content).toBe("Investigating the root cause");
 
     // 4. Block by another issue
     const blockerId = extractId(await runAgt(["create", "Blocker Task"], dir));
-    assertSuccess(
-      await runAgt(["blockages", "add", issueId, "--by", blockerId], dir),
-    );
+    assertSuccess(await runAgt(["blockages", "add", issueId, "--by", blockerId], dir));
 
-    let blockages = parseJson(
-      (await runAgt(["blockages", "list", issueId], dir)).stdout,
-    );
+    let blockages = parseJson((await runAgt(["blockages", "list", issueId], dir)).stdout);
     expect(blockages.blockedBy).toHaveLength(1);
     expect(blockages.blockedBy[0].status).toBe("active");
 
     // 5. Resolve the blocker
-    assertSuccess(
-      await runAgt(["blockages", "resolve", issueId, "--by", blockerId], dir),
-    );
+    assertSuccess(await runAgt(["blockages", "resolve", issueId, "--by", blockerId], dir));
 
-    blockages = parseJson(
-      (await runAgt(["blockages", "list", issueId], dir)).stdout,
-    );
+    blockages = parseJson((await runAgt(["blockages", "list", issueId], dir)).stdout);
     expect(blockages.blockedBy[0].status).toBe("resolved");
 
     // 6. Mark as done
@@ -97,9 +87,7 @@ describe("E2E: lifecycle", () => {
     expect(view.status).toBe("done");
 
     // 7. Verify full event history
-    const history = parseJson(
-      (await runAgt(["events", "list", issueId], dir)).stdout,
-    );
+    const history = parseJson((await runAgt(["events", "list", issueId], dir)).stdout);
     expect(history.length).toBeGreaterThanOrEqual(4); // creation, update(status+assignee), update(done)
   });
 
@@ -129,25 +117,19 @@ describe("E2E: lifecycle", () => {
     assertSuccess(await runAgt(["update", child1Id, "--status", "done"], dir));
 
     // Verify child1 is now done
-    const child1View = parseJson(
-      (await runAgt(["view", child1Id], dir)).stdout,
-    );
+    const child1View = parseJson((await runAgt(["view", child1Id], dir)).stdout);
     expect(child1View.status).toBe("done");
 
     // Complete child2 too so all children are done
     assertSuccess(await runAgt(["update", child2Id, "--status", "done"], dir));
 
-    // Now close parent — auto-closes done children
+    // Closing the parent does not implicitly mutate its children.
     assertSuccess(await runAgt(["update", parentId, "--status", "closed"], dir));
 
-    const child1AfterClose = parseJson(
-      (await runAgt(["view", child1Id], dir)).stdout,
-    );
-    expect(child1AfterClose.status).toBe("closed");
+    const child1AfterClose = parseJson((await runAgt(["view", child1Id], dir)).stdout);
+    expect(child1AfterClose.status).toBe("done");
 
-    const child2AfterClose = parseJson(
-      (await runAgt(["view", child2Id], dir)).stdout,
-    );
-    expect(child2AfterClose.status).toBe("closed");
+    const child2AfterClose = parseJson((await runAgt(["view", child2Id], dir)).stdout);
+    expect(child2AfterClose.status).toBe("done");
   });
 });

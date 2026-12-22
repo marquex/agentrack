@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AgentrackError } from "../../../src/core/errors";
 import { Tracker } from "../../../src/core/tracker";
 
 describe("Tracker", () => {
@@ -263,9 +264,12 @@ describe("Tracker", () => {
       test("throws INVALID_TOKEN when explicit token does not match any user", async () => {
         await tracker.usersRegister("alice");
 
-        expect(() =>
-          tracker.usersRegenerate("alice", { token: "tk_deadbeef" }),
-        ).toThrow(/Invalid authentication token/);
+        const result = await tracker.usersRegenerate("alice", { token: "tk_deadbeef" });
+        expect(result).toBeInstanceOf(AgentrackError);
+        if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+        expect(result.result).toBe("INVALID_TOKEN");
+        expect(result.exitCode).toBe(3);
+        expect(result.message).toContain("Invalid authentication token");
       });
 
       test("omitting params preserves backward-compatible behavior", async () => {

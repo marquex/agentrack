@@ -33,50 +33,30 @@ describe("Edge Cases — Empty Tracker Operations", () => {
 
   test("view() with nonexistent ID returns NOT_FOUND", async () => {
     await tracker.init();
-    try {
-      await tracker.view("nonexistent");
-      expect.unreachable("Should have thrown");
-    } catch (err) {
-      expect(err).toBeInstanceOf(AgentrackError);
-      const e = err as AgentrackError;
-      expect(e.result).toBe("NOT_FOUND");
-    }
+    const result = await tracker.view("nonexistent");
+    expect(result).toBeInstanceOf(AgentrackError);
+    expect((result as AgentrackError).result).toBe("NOT_FOUND");
   });
 
   test("history() with nonexistent ID returns NOT_FOUND", async () => {
     await tracker.init();
-    try {
-      await tracker.history("nonexistent");
-      expect.unreachable("Should have thrown");
-    } catch (err) {
-      expect(err).toBeInstanceOf(AgentrackError);
-      const e = err as AgentrackError;
-      expect(e.result).toBe("NOT_FOUND");
-    }
+    const result = await tracker.history("nonexistent");
+    expect(result).toBeInstanceOf(AgentrackError);
+    expect((result as AgentrackError).result).toBe("NOT_FOUND");
   });
 
   test("commentsList() with nonexistent ID returns NOT_FOUND", async () => {
     await tracker.init();
-    try {
-      await tracker.commentsList("nonexistent");
-      expect.unreachable("Should have thrown");
-    } catch (err) {
-      expect(err).toBeInstanceOf(AgentrackError);
-      const e = err as AgentrackError;
-      expect(e.result).toBe("NOT_FOUND");
-    }
+    const result = await tracker.commentsList("nonexistent");
+    expect(result).toBeInstanceOf(AgentrackError);
+    expect((result as AgentrackError).result).toBe("NOT_FOUND");
   });
 
   test("blockagesList() with nonexistent ID returns NOT_FOUND", async () => {
     await tracker.init();
-    try {
-      await tracker.blockagesList("nonexistent");
-      expect.unreachable("Should have thrown");
-    } catch (err) {
-      expect(err).toBeInstanceOf(AgentrackError);
-      const e = err as AgentrackError;
-      expect(e.result).toBe("NOT_FOUND");
-    }
+    const result = await tracker.blockagesList("nonexistent");
+    expect(result).toBeInstanceOf(AgentrackError);
+    expect((result as AgentrackError).result).toBe("NOT_FOUND");
   });
 
   test("usersList() on empty tracker returns []", async () => {
@@ -112,18 +92,18 @@ describe("Edge Cases — Invalid JSON in Files", () => {
     const issueFile = join(trackerDir, "issues", `${id}.json`);
     writeFileSync(issueFile, "not valid json {{{");
 
-    expect(async () => {
-      await tracker.view(id!);
-    }).toThrow();
+    const result = await tracker.view(id!);
+    expect(result).toBeInstanceOf(AgentrackError);
+    expect((result as AgentrackError).result).toBe("INTERNAL_ERROR");
   });
 
   test("corrupt index.json causes list() to throw", async () => {
     const indexFile = join(trackerDir, "index.json");
     writeFileSync(indexFile, "broken json !!!");
 
-    expect(async () => {
-      await tracker.list();
-    }).toThrow();
+    const result = await tracker.list();
+    expect(result).toBeInstanceOf(AgentrackError);
+    expect((result as AgentrackError).result).toBe("INTERNAL_ERROR");
   });
 
   test("corrupt dependencies.json causes blockagesList() to throw", async () => {
@@ -131,18 +111,18 @@ describe("Edge Cases — Invalid JSON in Files", () => {
     const depsFile = join(trackerDir, "dependencies.json");
     writeFileSync(depsFile, "not json at all");
 
-    expect(async () => {
-      await tracker.blockagesList(id);
-    }).toThrow();
+    const result = await tracker.blockagesList(id);
+    expect(result).toBeInstanceOf(AgentrackError);
+    expect((result as AgentrackError).result).toBe("INTERNAL_ERROR");
   });
 
   test("corrupt config.json causes auth operations to throw", async () => {
     const configFile = join(trackerDir, "config.json");
     writeFileSync(configFile, "{invalid");
 
-    expect(async () => {
-      await tracker.list();
-    }).toThrow();
+    const result = await tracker.list();
+    expect(result).toBeInstanceOf(AgentrackError);
+    expect((result as AgentrackError).result).toBe("INTERNAL_ERROR");
   });
 });
 
@@ -170,44 +150,35 @@ describe("Edge Cases — Missing Files During Operations", () => {
     const issueFile = join(trackerDir, "issues", `${id}.json`);
     unlinkSync(issueFile);
 
-    try {
-      await tracker.view(id);
-      expect.unreachable("Should have thrown");
-    } catch (err) {
-      expect(err).toBeInstanceOf(AgentrackError);
-      const e = err as AgentrackError;
-      expect(e.result).toBe("ISSUE_MISSING");
-    }
+    const result = await tracker.view(id);
+    expect(result).toBeInstanceOf(AgentrackError);
+    expect((result as AgentrackError).result).toBe("ISSUE_MISSING");
   });
 
-  test("delete issue file after create — update() returns ISSUE_MISSING", async () => {
+  test("delete issue file after create — update() rejects invalid authoritative state", async () => {
     const { id } = (await tracker.create({ title: "Test" })) as { id: string };
     const issueFile = join(trackerDir, "issues", `${id}.json`);
     unlinkSync(issueFile);
 
-    try {
-      await tracker.update(id, { title: "Updated" });
-      expect.unreachable("Should have thrown");
-    } catch (err) {
-      expect(err).toBeInstanceOf(AgentrackError);
-      const e = err as AgentrackError;
-      expect(e.result).toBe("ISSUE_MISSING");
-    }
+    const result = await tracker.update(id, { title: "Updated" });
+    expect(result).toBeInstanceOf(AgentrackError);
+    const error = result as AgentrackError;
+    expect(error.result).toBe("INVALID_STATE");
+    expect(error.exitCode).toBe(15);
+    expect(error.message).toContain(`missing issue files for indexed IDs [${id}]`);
   });
 
-  test("delete issue file after create — commentsAdd() returns ISSUE_MISSING", async () => {
+  test("delete issue file after create — commentsAdd() rejects invalid authoritative state", async () => {
     const { id } = (await tracker.create({ title: "Test" })) as { id: string };
     const issueFile = join(trackerDir, "issues", `${id}.json`);
     unlinkSync(issueFile);
 
-    try {
-      await tracker.commentsAdd(id, { content: "Hello" });
-      expect.unreachable("Should have thrown");
-    } catch (err) {
-      expect(err).toBeInstanceOf(AgentrackError);
-      const e = err as AgentrackError;
-      expect(e.result).toBe("ISSUE_MISSING");
-    }
+    const result = await tracker.commentsAdd(id, { content: "Hello" });
+    expect(result).toBeInstanceOf(AgentrackError);
+    const error = result as AgentrackError;
+    expect(error.result).toBe("INVALID_STATE");
+    expect(error.exitCode).toBe(15);
+    expect(error.message).toContain(`missing issue files for indexed IDs [${id}]`);
   });
 });
 
@@ -301,14 +272,9 @@ describe("Edge Cases — Self-referencing and No-op Updates", () => {
     await tracker.init();
     const { id } = (await tracker.create({ title: "Self" })) as { id: string };
 
-    try {
-      await tracker.blockagesAdd(id, { blockerIds: [id] });
-      expect.unreachable("Should have thrown");
-    } catch (err) {
-      expect(err).toBeInstanceOf(AgentrackError);
-      const e = err as AgentrackError;
-      expect(e.result).toBe("BLOCKAGE_CYCLE");
-    }
+    const result = await tracker.blockagesAdd(id, { blockerIds: [id] });
+    expect(result).toBeInstanceOf(AgentrackError);
+    expect((result as AgentrackError).result).toBe("BLOCKAGE_CYCLE");
   });
 
   test("update status to same value is a no-op (no error)", async () => {

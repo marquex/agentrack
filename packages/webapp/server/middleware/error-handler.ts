@@ -1,39 +1,18 @@
 import type { Context } from "hono";
-import type { AgentrackError, ApiErrorResponse } from "../types.js";
+import type { ApiErrorResponse } from "../types.js";
+import { errorResponse, isAgentrackError } from "../utils/responses.js";
 
-/**
- * Maps agentrack errors to appropriate HTTP responses.
- */
-function handleAgentrackError(error: AgentrackError, c: Context) {
-  const statusMap: Record<string, number> = {
-    NOT_FOUND: 404,
-    NOT_INITIALIZED: 500,
-    TOKEN_REQUIRED: 403,
-    INVALID_TOKEN: 401,
-    VALIDATION_ERROR: 400,
-  };
-  const status = statusMap[error.result] || 500;
-  return c.json<ApiErrorResponse>(
-    { error: true, code: error.result, message: error.message },
-    status
-  );
-}
-
-/**
- * Global error handler middleware for the Hono app.
- * Catches agentrack errors and maps them to HTTP responses.
- */
-export function errorHandler(err: Error, c: Context) {
-  console.error(`[Error] ${err.message}`);
-
-  // Check if it's an agentrack error (has result property)
-  const agentrackError = err as AgentrackError & Error;
-  if (agentrackError.result) {
-    return handleAgentrackError(agentrackError, c);
+/** Global boundary for unexpected throws; direct library errors use resultResponse. */
+export function errorHandler(error: Error, c: Context) {
+  if (isAgentrackError(error)) {
+    console.error(`[Agentrack error] ${error.result}`);
+    return errorResponse(c, error);
   }
-
+  // Avoid logging or returning arbitrary thrown messages: they can include
+  // paths or user-provided session references. The route response is stable.
+  console.error("[Error] Unexpected server error");
   return c.json<ApiErrorResponse>(
-    { error: true, code: "INTERNAL_ERROR", message: err.message },
-    500
+    { error: true, code: "INTERNAL_ERROR", message: "An unexpected error occurred." },
+    500,
   );
 }

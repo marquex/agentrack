@@ -1,6 +1,6 @@
 import { AgentrackError } from "../../core/errors";
 import { Tracker } from "../../core/tracker";
-import type { IssueStatus, UpdateParams } from "../../types";
+import type { UpdateParams } from "../../types";
 import { writeStderr, writeStdout } from "../output";
 
 interface UpdateOptions {
@@ -23,7 +23,7 @@ export async function updateAction(issueId: string, options: UpdateOptions): Pro
 
     if (options.title !== undefined) params.title = options.title;
     if (options.description !== undefined) params.description = options.description;
-    if (options.status !== undefined) params.status = options.status as IssueStatus;
+    if (options.status !== undefined) params.status = options.status;
     if (options.assignee !== undefined) params.assignee = options.assignee;
     if (options.tags !== undefined) {
       params.tags = options.tags.split(",").map((t) => t.trim());

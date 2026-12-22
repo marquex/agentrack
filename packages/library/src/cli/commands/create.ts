@@ -1,6 +1,6 @@
 import { AgentrackError } from "../../core/errors";
 import { Tracker } from "../../core/tracker";
-import type { CreateParams, IssueStatus } from "../../types";
+import type { CreateParams } from "../../types";
 import { writeStderr, writeStdout } from "../output";
 
 interface CreateOptions {
@@ -26,7 +26,7 @@ export async function createAction(title: string, options: CreateOptions): Promi
     if (options.tags !== undefined) {
       params.tags = options.tags.split(",").map((t) => t.trim());
     }
-    if (options.status !== undefined) params.status = options.status as IssueStatus;
+    if (options.status !== undefined) params.status = options.status;
     if (options.priority !== undefined) {
       params.priority = Number.parseInt(options.priority, 10) as 1 | 2 | 3 | 4 | 5;
     }

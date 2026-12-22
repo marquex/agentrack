@@ -88,27 +88,19 @@ describe("Tracker", () => {
 
     test("strict mode: list without token throws TOKEN_REQUIRED", async () => {
       setAuthMode("strict");
-      try {
-        await tracker.list();
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("TOKEN_REQUIRED");
-        expect(e.exitCode).toBe(2);
-      }
+      const err = await tracker.list();
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("TOKEN_REQUIRED");
+      expect(e.exitCode).toBe(2);
     });
 
     test("strict mode: view without token throws TOKEN_REQUIRED", async () => {
       setAuthMode("strict");
-      try {
-        await tracker.view("any1234567");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("TOKEN_REQUIRED");
-      }
+      const err = await tracker.view("any1234567");
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("TOKEN_REQUIRED");
     });
 
     test("with valid token: create uses author from token", async () => {
@@ -262,14 +254,10 @@ describe("Tracker", () => {
       if (!("id" in created)) throw new Error("Create failed");
 
       setAuthMode("strict");
-      try {
-        await tracker.commentsList(created.id);
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("TOKEN_REQUIRED");
-      }
+      const err = await tracker.commentsList(created.id);
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("TOKEN_REQUIRED");
     });
 
     test("with valid token: commentsAdd uses author from token", async () => {

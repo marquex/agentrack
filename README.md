@@ -1,20 +1,19 @@
 # agentrack
 
-Issue tracker designed for AI agents — file-backed, event-sourced, git-friendly.
+Agentrack is a local-first library for organizing project work. Create issues, describe their relationships, and keep project data in your filesystem and Git repository. Use it through the TypeScript API, the CLI, or the web application; it does not require an agent workflow.
 
-Every issue is an append-only event log stored as JSON. State is computed by replaying events, so the full history of every issue is always preserved. All data lives in a `.agentrack/` directory inside your project, making it easy to version-control alongside your code.
+The library is intended to be flexible about what issues and their hierarchy represent. People and external tools can build their own processes around it.
 
-## Features
+## Current features
 
-- **File-backed** — all state is JSON in `.agentrack/`, ready for `git add`
-- **Event-sourced** — every change is an immutable event; full history is always available
-- **CLI + Programmatic API** — use from the shell or import as a library, same JSON output
-- **Issue hierarchy** — parent/child relationships with automatic status propagation
-- **Blockage tracking** — dependency graph with cycle detection and auto-resolution
-- **Comments** — add, update, delete per issue, computed from events
-- **Auth modes** — `open`, `read-only`, or `strict` token-based authentication
-- **Git worktree sync** — `.agentrack/` lives on a dedicated orphan branch, shared across all code branches via `agt push`/`agt pull`
-- **Zero runtime deps** (besides `commander` for CLI parsing)
+- **Local files and Git** — tracker data lives in JSON files. In a Git repository, the CLI can mount the data as a worktree on a separate tracker branch in the same repository.
+- **Library and CLI** — manage issues programmatically or with the `agt` command.
+- **Web application** — visualize and manage issues through a web interface.
+- **Hierarchy and dependencies** — organize issues as parent and child, and record blockages between them.
+- **Comments and history** — discuss work on issues and inspect events used to compute their current state.
+- **Attribution** — associate changes with users through configurable token-based API access modes.
+
+Agentrack stores event-based history, but the files can be modified or deleted; it is not an immutable or tamper-proof audit log. Its user and token features are cooperative attribution and API access controls, not a security boundary against someone with access to the tracker files.
 
 ## Install
 
@@ -22,235 +21,119 @@ Every issue is an append-only event log stored as JSON. State is computed by rep
 npm install agentrack
 ```
 
-Requires Node.js >= 20 or Bun >= 1.0.
+The package requires Node.js 20 or later. The CLI is installed as `agt`.
 
-## Quick Start
+## Quick start
 
-### CLI
-
-```bash
-# Initialize a tracker in the current directory
-npx agentrack init
-
-# Create an issue
-npx agentrack create "Fix login bug" --priority 2 --tags bug,auth
-
-# List open issues
-npx agentrack list
-
-# Get the recommended next issue to work on for a user
-npx agentrack next alice
-
-# View an issue
-npx agentrack view <issueId>
-
-# Update an issue
-npx agentrack update <issueId> --status in-progress --assignee alice
-
-# View full event history
-npx agentrack history <issueId>
-
-# Sync issue data to remote
-npx agentrack push
-
-# Sync issue data from remote
-npx agentrack pull
-```
-
-### Comments
+From the root of a project:
 
 ```bash
-npx agentrack comments add <issueId> --content "Reproduced on staging"
-npx agentrack comments list <issueId>
-npx agentrack comments update <issueId> <commentId> --content "Updated note"
-npx agentrack comments delete <issueId> <commentId>
+# Initialize a tracker
+npx agt init
+
+# Create and list issues
+npx agt create "Fix login bug" --priority 2 --tags bug,auth
+npx agt list --status-category ready
+
+# Inspect and update an issue
+npx agt view <issueId>
+npx agt update <issueId> --status in-progress --assignee alice
+npx agt events list <issueId>
+
+# Add context and dependencies
+npx agt comments add <issueId> --content "Reproduced on staging"
+npx agt blockages add <blockedId> --by <blockerId>
+npx agt blockages list <blockedId>
 ```
 
-### Blockages
-
-```bash
-# Mark issue A as blocked by issue B
-npx agentrack blockages add <blockedId> --by <blockerId>
-
-# View what blocks / is blocked by an issue
-npx agentrack blockages list <issueId>
-
-# Resolve a blockage (also happens automatically when blocker is done/closed)
-npx agentrack blockages resolve <blockedId> --by <blockerId>
-
-# Remove a blockage entirely
-npx agentrack blockages delete <blockedId> --by <blockerId>
-```
-
-### Users & Auth
-
-```bash
-# Register a user and get a token
-npx agentrack users register alice
-
-# List registered users
-npx agentrack users list
-
-# Revoke a user
-npx agentrack users revoke alice
-
-# Regenerate token (self-service, requires your own token)
-AGT_USER_TOKEN=tk_xxxxxxxx npx agentrack users regenerate alice
-```
-
-### Sync
-
-```bash
-# Commit and push local changes to the remote _agentrack branch
-npx agentrack push
-
-# Push with a custom commit message
-npx agentrack push --message "reviewed all open issues"
-
-# Pull latest changes from the remote _agentrack branch
-npx agentrack pull
-```
+CLI output is JSON. Run `npx agt --help` or `npx agt <command> --help` for available commands and options.
 
 ### Programmatic API
 
 ```typescript
-import { Tracker } from "agentrack";
+import { AgentrackError, Tracker } from "agentrack";
 
-const tracker = new Tracker(); // resolves .agentrack/ from cwd
+const tracker = new Tracker(); // resolves tracker data from the current directory
+const initialized = await tracker.init();
+if (initialized instanceof AgentrackError) throw initialized;
 
-// Initialize
-await tracker.init();
-
-// Create an issue
-const { id } = await tracker.create({
+const created = await tracker.create({
   title: "Fix login bug",
   priority: 2,
   tags: ["bug", "auth"],
 });
 
-// List issues
-const issues = await tracker.list({ status: "open" });
-
-// Get the recommended next issue to work on
-const nextIssue = await tracker.next("alice");
-// Returns the highest-priority, unblocked issue assigned to alice
-
-// View an issue with full computed state
-const issue = await tracker.view(id);
-
-// Update an issue
-await tracker.update(id, { status: "in-progress", assignee: "alice" });
-
-// Full event history
-const events = await tracker.history(id);
+if (created instanceof AgentrackError) {
+  console.error(created.message);
+} else {
+  const issue = await tracker.view(created.id);
+  if (issue instanceof AgentrackError) console.error(issue.message);
+  else console.log(issue);
+}
 ```
 
-### Worktree Sync API
+Public `Tracker` operations return an `AgentrackError` value on operational failure; check the declared return type before using a result. `Tracker.init()` creates local data and returns `{ result: "OK", path }` on success or an error value on failure. It does not set up a Git worktree, unlike the CLI's Git-aware `agt init`. Cooperating initializers avoid overwriting an existing destination; see the [initialization race limitation](docs/migration-guide.md#initialization-and-races) and [API error guidance](docs/migration-guide.md#javascript-api-errors).
 
-```typescript
-import {
-  initWorktree,
-  pushWorktree,
-  pullWorktree,
-  isWorktreeInitialized,
-} from "agentrack";
+### Web application
 
-// Initialize git worktree (usually called by `agt init`)
-const result = initWorktree(process.cwd());
-// result: { scenario: "fresh" | "join" | "already_initialized", path: "/abs/path/to/.agentrack" }
-
-// Stage, commit, and push changes to remote
-const syncResult = pushWorktree(process.cwd());
-// syncResult: { synced: true, commitCount: 1 } or { synced: false, message: "No changes to sync" }
-
-// Pull latest from remote
-const pullResult = pullWorktree(process.cwd());
-// pullResult: { updated: true } or { updated: false }
-```
-
-## How It Works
-
-Running `agt init` creates a `.agentrack/` directory in your project. The directory is mounted as a **git worktree** on a dedicated orphan branch (`_agentrack`), which means issue data is independent of your code branches — everyone sees the same issues regardless of whether they're on `main`, `feature-x`, or any other branch.
-
-```
-repo/
-├── .git/                  # main repository
-├── .gitignore             # contains "/.agentrack/"
-├── src/                   # tracked on your code branch
-└── .agentrack/            # git worktree → _agentrack branch
-    ├── config.json        # Auth mode and defaults
-    ├── index.json         # Sorted index of all issues (open + closed)
-    ├── dependencies.json  # Blockage graph (blockedBy + blocks)
-    ├── users.json         # Registered users and tokens
-    └── issues/
-        └── l0j3k2a9b7.json  # One file per issue — append-only event log
-```
-
-Use `agt push` to sync local changes to the remote and `agt pull` to fetch updates from collaborators.
-
-Each issue file is an array of events:
-
-```json
-[
-  { "type": "creation", "timestamp": "...", "author": "alice" },
-  { "type": "update", "timestamp": "...", "author": "alice", "content": { "status": "in-progress" } },
-  { "type": "comment", "timestamp": "...", "author": "bob", "content": { "id": "m4n5o6p7q8", "content": "Looking into it" } },
-  { "type": "update", "timestamp": "...", "author": "alice", "content": { "status": "done" } }
-]
-```
-
-The current state of an issue is always computed by replaying its event log. There is no mutable state — only events.
-
-## Issue Status Flow
-
-```
-idea → todo → in-progress → done → closed
-```
-
-Hierarchical constraints are enforced:
-
-- A `closed` parent cannot have new children added
-- When a parent is closed, all `done` children are automatically closed (downward cascade)
-- When all children of a parent are `done` or `closed`, the parent is auto-promoted to `done` (upward promotion)
-
-Blockages are auto-resolved when the blocking issue moves to `done` or `closed`.
-
-## Configuration
-
-Auth mode is set in `.agentrack/config.json`:
-
-| Mode | Behavior |
-|------|----------|
-| `open` | Writes use `defaultUser` if no token provided |
-| `read-only` | Reads are open, writes require a token |
-| `strict` | All operations require a token |
-
-Default on `init` is `open` with `defaultUser: "anonymous"`.
-
-## Developing agentrack
-
-If you're contributing to agentrack itself, you can link the local build so the `agt` CLI points to your working copy:
+To run the web application from a checkout of this repository, install the workspace dependencies with Bun and start the development servers:
 
 ```bash
-# From the repo root
-cd packages/library
-npm link            # creates a global symlink to packages/library/dist/bin.js
-cd ../..
-
-# Verify it works
-agt --version   # → 0.1.0
-
-# Initialize dogfooding (issues tracked in this repo)
-agt init
-
-# After making code changes, rebuild to pick them up
-cd packages/library && bun run build && cd ../..
-
-# Create issues to track development work
-agt create "Add feature X" --priority 2 --tags enhancement
+bun install
+bun run webapp
 ```
 
-The `.agentrack/` directory at the repo root is committed to git — issues live alongside the code they describe.
+The web application is a way to inspect and manage tracker data manually. It uses the library and does not require an agent runner.
+
+## Storage and Git sync
+
+Inside a Git repository, `agt init` normally sets up `.agentrack/` as a worktree on the `_agentrack` branch. The data is accessible in the project filesystem but is stored on a separate branch from the code. Outside a Git repository, initialization creates a plain local tracker directory instead.
+
+```text
+repo/
+├── .git/
+├── src/                   # code on the current code branch
+└── .agentrack/            # tracker files; Git worktree when initialized in a repo
+    ├── config.json
+    ├── index.json
+    ├── dependencies.json
+    ├── users.json
+    └── issues/
+```
+
+Git-aware `agt init` reports whether it created a fresh tracker or joined an existing tracker branch; a fresh setup may commit `.gitignore` and tracker data locally, and reports whether it was published. It does not overwrite an existing initialized destination. Review its output and Git state when initializing an existing project; see [initialization limits](docs/migration-guide.md#initialization-and-races).
+
+In a Git-backed tracker, use the sync commands to exchange changes with collaborators:
+
+```bash
+npx agt pull  # fetch and integrate tracker data from the remote
+npx agt push  # commit local tracker changes and push them to the remote
+```
+
+Pull and push are explicit operations; ordinary `Tracker` methods do not automatically sync. `agt push` reports a no-op when there is nothing to publish, reports local-only success when no remote is configured, and marks publication only after a configured remote push succeeds. `agt pull` reports whether it updated the local worktree; failures are reported as errors. A local change is not necessarily published until a push succeeds, and collaborators do not automatically see one another's latest changes. Concurrent changes may require Git conflict resolution. A pull before working reduces staleness but cannot guarantee that another machine has not changed the tracker in the meantime. See [local writes, publication, and freshness](docs/migration-guide.md#local-writes-git-publication-and-freshness).
+
+Issues are stored as arrays of events, and their current state is computed from those events. Supporting files hold indexes and relationships. History is useful for understanding changes, but hard-deleting an issue removes its local issue file, and the tracker files themselves remain editable.
+
+## Current issue behavior
+
+Statuses are configurable names per nesting level, classified as `pending`, `ready`, or `closed`; these categories do not enforce transitions. The default names are `idea` (pending), `todo`, `in-progress`, and `done` (ready), and `closed` (closed). Without configured nesting labels, levels are numeric and unbounded. Mutations do not automatically change other issues; hierarchy and blockage relationships are changed explicitly. Deleting an issue is rejected while it has children, blockage references, or milestone references; remove those references first. See the [migration and compatibility guide](docs/migration-guide.md#statuses-categories-and-nesting-levels) for configuration and compatibility details.
+
+## Direction
+
+The project is a general-purpose library for describing project work, with a web application that makes that data useful to manage manually. Roadmaps, milestones, and references to external agent sessions are supported; they do not provide agent scheduling or orchestration. Existing agent workflows and runners in this repository are experiments, not part of the library's required usage model.
+
+## Documentation and development
+
+User documentation is in [`docs/markdown/`](docs/markdown/). The CLI reference, JavaScript reference, storage guide, and hierarchy guide describe the existing implementation; check the current code where documentation and behavior differ.
+
+For library development:
+
+```bash
+cd packages/library
+bun run typecheck
+bun test
+bun run build
+```
 
 ## License
 

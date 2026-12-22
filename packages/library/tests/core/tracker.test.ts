@@ -23,8 +23,11 @@ describe("Tracker", () => {
     test("creates .agentrack/ with all files and correct contents", async () => {
       const tracker = new Tracker(testDir);
       const result = await tracker.init();
+      if (result instanceof AgentrackError) throw result;
 
       expect(result.result).toBe("OK");
+
+
       expect(result.path).toBe(resolve(join(testDir, ".agentrack")));
 
       // Verify directory exists
@@ -34,9 +37,7 @@ describe("Tracker", () => {
       expect(existsSync(join(testDir, ".agentrack", "issues"))).toBe(true);
 
       // Verify config.json
-      const config = JSON.parse(
-        readFileSync(join(testDir, ".agentrack", "config.json"), "utf-8"),
-      );
+      const config = JSON.parse(readFileSync(join(testDir, ".agentrack", "config.json"), "utf-8"));
       expect(config).toEqual({
         auth: {
           mode: "open",
@@ -68,15 +69,14 @@ describe("Tracker", () => {
       });
     });
 
-    test("is idempotent — second call returns ALREADY_INITIALIZED", async () => {
+    test("fails when the destination already exists", async () => {
       const tracker = new Tracker(testDir);
+      await tracker.init();
 
-      const first = await tracker.init();
-      expect(first.result).toBe("OK");
-
-      const second = await tracker.init();
-      expect(second.result).toBe("ALREADY_INITIALIZED");
-      expect(second.path).toBe(resolve(join(testDir, ".agentrack")));
+      const result = await tracker.init();
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result).toMatchObject({ result: "INVALID_STATE", exitCode: 15 });
     });
 
     test("does not overwrite existing files", async () => {
@@ -88,8 +88,13 @@ describe("Tracker", () => {
       const configPath = join(testDir, ".agentrack", "config.json");
       const originalContent = readFileSync(configPath, "utf-8");
 
-      // Call init again
-      await tracker.init();
+      // Existing destinations are failures, not successful no-ops.
+      const result = await tracker.init();
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result.result).toBe("INVALID_STATE");
+
+      expect(result.exitCode).toBe(15);
 
       // Verify config was NOT overwritten
       const contentAfter = readFileSync(configPath, "utf-8");
@@ -100,9 +105,7 @@ describe("Tracker", () => {
       const tracker = new Tracker(testDir);
       await tracker.init();
 
-      const config = JSON.parse(
-        readFileSync(join(testDir, ".agentrack", "config.json"), "utf-8"),
-      );
+      const config = JSON.parse(readFileSync(join(testDir, ".agentrack", "config.json"), "utf-8"));
       expect(config.auth.mode).toBe("open");
       expect(config.auth.defaultUser).toBe("anonymous");
     });
@@ -150,10 +153,11 @@ describe("Tracker", () => {
         expect(existsSync(issuePath)).toBe(true);
 
         const events = JSON.parse(readFileSync(issuePath, "utf-8"));
-        expect(events).toHaveLength(2);
+        expect(events).toHaveLength(3);
         expect(events[0].type).toBe("creation");
-        expect(events[1].type).toBe("update");
-        expect(events[1].content.title).toBe("Test Issue");
+        expect(events[1].type).toBe("level-assigned");
+        expect(events[2].type).toBe("update");
+        expect(events[2].content.title).toBe("Test Issue");
       }
     });
 
@@ -161,9 +165,7 @@ describe("Tracker", () => {
       const result = await tracker.create({ title: "Test Issue" });
 
       if ("id" in result) {
-        const index = JSON.parse(
-          readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"),
-        );
+        const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
         expect(index.open).toHaveLength(1);
         expect(index.open[0].id).toBe(result.id);
         expect(index.open[0].title).toBe("Test Issue");
@@ -187,9 +189,7 @@ describe("Tracker", () => {
       });
 
       if ("id" in result) {
-        const index = JSON.parse(
-          readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"),
-        );
+        const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
         const entry = index.open.find((e: { id: string }) => e.id === result.id);
         expect(entry.title).toBe("Full Issue");
         expect(entry.status).toBe("todo");
@@ -207,9 +207,7 @@ describe("Tracker", () => {
       });
 
       if ("id" in result) {
-        const index = JSON.parse(
-          readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"),
-        );
+        const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
         expect(index.open).toHaveLength(0);
         expect(index.closed).toHaveLength(1);
         expect(index.closed[0].id).toBe(result.id);
@@ -223,12 +221,10 @@ describe("Tracker", () => {
       );
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.create({ title: "Test" });
-        expect(true).toBe(false); // Should not reach here
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-      }
+      const result = await uninitTracker.create({ title: "Test" });
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result).toMatchObject({ result: "NOT_INITIALIZED", exitCode: 1 });
       rmSync(uninitDir, { recursive: true, force: true });
     });
 
@@ -275,11 +271,12 @@ describe("Tracker", () => {
       expect(result).toHaveLength(2);
     });
 
-    test("filters by status=open (excludes closed)", async () => {
+    test("filters exact status and explicit category", async () => {
       await tracker.create({ title: "Open Issue" });
       await tracker.create({ title: "Closed Issue", status: "closed" });
 
-      const result = await tracker.list({ status: "open" });
+      expect(await tracker.list({ status: "open" })).toHaveLength(0);
+      const result = await tracker.list({ statusCategory: "pending" });
       expect(result).toHaveLength(1);
       expect(result[0].title).toBe("Open Issue");
     });
@@ -364,12 +361,10 @@ describe("Tracker", () => {
       );
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.list();
-        expect(true).toBe(false); // Should not reach here
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-      }
+      const result = await uninitTracker.list();
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result).toMatchObject({ result: "NOT_INITIALIZED", exitCode: 1 });
       rmSync(uninitDir, { recursive: true, force: true });
     });
   });
@@ -404,8 +399,11 @@ describe("Tracker", () => {
       }
     });
 
-    test("throws NOT_FOUND for non-existent id", async () => {
-      expect(tracker.view("missing12345")).rejects.toThrow(AgentrackError);
+    test("returns NOT_FOUND for non-existent id", async () => {
+      const result = await tracker.view("missing12345");
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result).toMatchObject({ result: "NOT_FOUND", exitCode: 5 });
     });
 
     test("throws ISSUE_MISSING when file is deleted", async () => {
@@ -416,7 +414,10 @@ describe("Tracker", () => {
         const issuePath = join(testDir, ".agentrack", "issues", `${created.id}.json`);
         unlinkSync(issuePath);
 
-        expect(tracker.view(created.id)).rejects.toThrow(AgentrackError);
+        const result = await tracker.view(created.id);
+        expect(result).toBeInstanceOf(AgentrackError);
+        if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+        expect(result).toMatchObject({ result: "ISSUE_MISSING", exitCode: 6 });
       }
     });
 
@@ -424,12 +425,10 @@ describe("Tracker", () => {
       const uninitDir = join(tmpdir(), `no-agentrack-${Date.now()}`);
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.view("abc1234567");
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-      }
+      const result = await uninitTracker.view("abc1234567");
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result).toMatchObject({ result: "NOT_INITIALIZED", exitCode: 1 });
       rmSync(uninitDir, { recursive: true, force: true });
     });
   });
@@ -488,10 +487,10 @@ describe("Tracker", () => {
 
         const issuePath = join(testDir, ".agentrack", "issues", `${created.id}.json`);
         const events = JSON.parse(readFileSync(issuePath, "utf-8"));
-        // creation + initial update + our update = 3 events
-        expect(events).toHaveLength(3);
-        expect(events[2].type).toBe("update");
-        expect(events[2].content.title).toBe("Updated");
+        // creation + level assignment + initial update + our update = 4 events
+        expect(events).toHaveLength(4);
+        expect(events[3].type).toBe("update");
+        expect(events[3].content.title).toBe("Updated");
       }
     });
 
@@ -501,9 +500,7 @@ describe("Tracker", () => {
       if ("id" in created) {
         await tracker.update(created.id, { status: "closed" });
 
-        const index = JSON.parse(
-          readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"),
-        );
+        const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
         expect(index.open).toHaveLength(0);
         expect(index.closed).toHaveLength(1);
         expect(index.closed[0].id).toBe(created.id);
@@ -516,9 +513,7 @@ describe("Tracker", () => {
       if ("id" in created) {
         await tracker.update(created.id, { status: "todo" });
 
-        const index = JSON.parse(
-          readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"),
-        );
+        const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
         expect(index.open).toHaveLength(1);
         expect(index.closed).toHaveLength(0);
         expect(index.open[0].status).toBe("todo");
@@ -529,12 +524,18 @@ describe("Tracker", () => {
       const created = await tracker.create({ title: "Test" });
 
       if ("id" in created) {
-        expect(tracker.update(created.id, {})).rejects.toThrow(AgentrackError);
+        const result = await tracker.update(created.id, {});
+        expect(result).toBeInstanceOf(AgentrackError);
+        if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+        expect(result).toMatchObject({ result: "INVALID_PARAMS", exitCode: 10 });
       }
     });
 
     test("throws NOT_FOUND for non-existent id", async () => {
-      expect(tracker.update("missing12345", { title: "Test" })).rejects.toThrow(AgentrackError);
+      const result = await tracker.update("missing12345", { title: "Test" });
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result).toMatchObject({ result: "NOT_FOUND", exitCode: 5 });
     });
 
     test("throws ISSUE_MISSING when file is deleted", async () => {
@@ -544,7 +545,12 @@ describe("Tracker", () => {
         const issuePath = join(testDir, ".agentrack", "issues", `${created.id}.json`);
         unlinkSync(issuePath);
 
-        expect(tracker.update(created.id, { title: "Updated" })).rejects.toThrow(AgentrackError);
+        const result = await tracker.update(created.id, { title: "Updated" });
+        expect(result).toBeInstanceOf(AgentrackError);
+        if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+        expect(result.result).toBe("INVALID_STATE");
+        expect(result.exitCode).toBe(15);
+        expect(result.message).toContain(`missing issue files for indexed IDs [${created.id}]`);
       }
     });
 
@@ -561,7 +567,7 @@ describe("Tracker", () => {
       }
     });
 
-    test("clears parentId by setting to null", async () => {
+    test("rejects detaching a non-root issue to preserve its depth", async () => {
       // Create parent first (hierarchy validation requires parent to exist)
       const parent = await tracker.create({ title: "Parent" });
       if (!("id" in parent)) throw new Error("Parent create failed");
@@ -569,12 +575,13 @@ describe("Tracker", () => {
       const created = await tracker.create({ title: "Child", parentId: parent.id });
 
       if ("id" in created) {
-        await tracker.update(created.id, { parentId: null });
-
+        const result = await tracker.update(created.id, { parentId: null });
+        expect(result).toBeInstanceOf(AgentrackError);
+        if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+        expect(result.result).toBe("HIERARCHY_CONSTRAINT");
+        expect(result.exitCode).toBe(12);
         const viewed = await tracker.view(created.id);
-        if ("parentId" in viewed) {
-          expect(viewed.parentId).toBeNull();
-        }
+        if ("parentId" in viewed) expect(viewed.parentId).toBe(parent.id);
       }
     });
   });
@@ -595,9 +602,10 @@ describe("Tracker", () => {
 
         expect(Array.isArray(result)).toBe(true);
         if (Array.isArray(result)) {
-          expect(result).toHaveLength(2);
+          expect(result).toHaveLength(3);
           expect(result[0].type).toBe("creation");
-          expect(result[1].type).toBe("update");
+          expect(result[1].type).toBe("level-assigned");
+          expect(result[2].type).toBe("update");
         }
       }
     });
@@ -611,14 +619,17 @@ describe("Tracker", () => {
         const result = await tracker.history(created.id);
 
         if (Array.isArray(result)) {
-          expect(result).toHaveLength(3);
-          expect(result[2].type).toBe("update");
+          expect(result).toHaveLength(4);
+          expect(result[3].type).toBe("update");
         }
       }
     });
 
     test("throws NOT_FOUND for non-existent id", async () => {
-      expect(tracker.history("missing12345")).rejects.toThrow(AgentrackError);
+      const result = await tracker.history("missing12345");
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result).toMatchObject({ result: "NOT_FOUND", exitCode: 5 });
     });
 
     test("throws ISSUE_MISSING when file is deleted", async () => {
@@ -628,7 +639,10 @@ describe("Tracker", () => {
         const issuePath = join(testDir, ".agentrack", "issues", `${created.id}.json`);
         unlinkSync(issuePath);
 
-        expect(tracker.history(created.id)).rejects.toThrow(AgentrackError);
+        const result = await tracker.history(created.id);
+        expect(result).toBeInstanceOf(AgentrackError);
+        if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+        expect(result).toMatchObject({ result: "ISSUE_MISSING", exitCode: 6 });
       }
     });
 
@@ -636,12 +650,10 @@ describe("Tracker", () => {
       const uninitDir = join(tmpdir(), `no-agentrack-${Date.now()}`);
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.history("abc1234567");
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-      }
+      const result = await uninitTracker.history("abc1234567");
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result).toMatchObject({ result: "NOT_INITIALIZED", exitCode: 1 });
       rmSync(uninitDir, { recursive: true, force: true });
     });
   });
@@ -651,15 +663,11 @@ describe("Tracker", () => {
       const tracker = new Tracker(testDir);
       await tracker.init();
 
-      try {
-        await tracker.view("missing12345");
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_FOUND");
-        expect(e.exitCode).toBe(5);
-      }
+      const result = await tracker.view("missing12345");
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result.result).toBe("NOT_FOUND");
+      expect(result.exitCode).toBe(5);
     });
 
     test("ISSUE_MISSING has exitCode 6", async () => {
@@ -671,15 +679,11 @@ describe("Tracker", () => {
         const issuePath = join(testDir, ".agentrack", "issues", `${created.id}.json`);
         unlinkSync(issuePath);
 
-        try {
-          await tracker.view(created.id);
-          expect(true).toBe(false);
-        } catch (err) {
-          expect(err).toBeInstanceOf(AgentrackError);
-          const e = err as AgentrackError;
-          expect(e.result).toBe("ISSUE_MISSING");
-          expect(e.exitCode).toBe(6);
-        }
+        const result = await tracker.view(created.id);
+        expect(result).toBeInstanceOf(AgentrackError);
+        if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+        expect(result.result).toBe("ISSUE_MISSING");
+        expect(result.exitCode).toBe(6);
       }
     });
 
@@ -689,15 +693,11 @@ describe("Tracker", () => {
 
       const created = await tracker.create({ title: "Test" });
       if ("id" in created) {
-        try {
-          await tracker.update(created.id, {});
-          expect(true).toBe(false);
-        } catch (err) {
-          expect(err).toBeInstanceOf(AgentrackError);
-          const e = err as AgentrackError;
-          expect(e.result).toBe("INVALID_PARAMS");
-          expect(e.exitCode).toBe(10);
-        }
+        const result = await tracker.update(created.id, {});
+        expect(result).toBeInstanceOf(AgentrackError);
+        if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+        expect(result.result).toBe("INVALID_PARAMS");
+        expect(result.exitCode).toBe(10);
       }
     });
 
@@ -709,20 +709,16 @@ describe("Tracker", () => {
       mkdirSync(uninitDir, { recursive: true });
       const tracker = new Tracker(uninitDir);
 
-      try {
-        await tracker.create({ title: "Test" });
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_INITIALIZED");
-        expect(e.exitCode).toBe(1);
-      }
+      const result = await tracker.create({ title: "Test" });
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result.result).toBe("NOT_INITIALIZED");
+      expect(result.exitCode).toBe(1);
 
       rmSync(uninitDir, { recursive: true, force: true });
     });
 
-    test("ISSUE_MISSING on update has exitCode 6", async () => {
+    test("update rejects invalid authoritative state when issue file is missing", async () => {
       const tracker = new Tracker(testDir);
       await tracker.init();
 
@@ -731,35 +727,33 @@ describe("Tracker", () => {
         const issuePath = join(testDir, ".agentrack", "issues", `${created.id}.json`);
         unlinkSync(issuePath);
 
-        try {
-          await tracker.update(created.id, { title: "New Title" });
-          expect(true).toBe(false);
-        } catch (err) {
-          expect(err).toBeInstanceOf(AgentrackError);
-          const e = err as AgentrackError;
-          expect(e.result).toBe("ISSUE_MISSING");
-          expect(e.exitCode).toBe(6);
-        }
+        const result = await tracker.update(created.id, { title: "New Title" });
+        expect(result).toBeInstanceOf(AgentrackError);
+        if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+        expect(result.result).toBe("INVALID_STATE");
+        expect(result.exitCode).toBe(15);
+        expect(result.message).toContain(`missing issue files for indexed IDs [${created.id}]`);
       }
     });
 
-    test("HIERARCHY_CONSTRAINT has exitCode 12", async () => {
+    test("parent status update does not constrain child status", async () => {
       const tracker = new Tracker(testDir);
       await tracker.init();
 
       const parent = await tracker.create({ title: "Parent" });
       if (!("id" in parent)) throw new Error("Parent create failed");
-      await tracker.create({ title: "Child", parentId: parent.id, status: "in-progress" });
+      const child = await tracker.create({
+        title: "Child",
+        parentId: parent.id,
+        status: "in-progress",
+      });
+      if (!("id" in child)) throw new Error("Child create failed");
 
-      try {
-        await tracker.update(parent.id, { status: "done" });
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("HIERARCHY_CONSTRAINT");
-        expect(e.exitCode).toBe(12);
-      }
+      await tracker.update(parent.id, { status: "done" });
+      const parentView = await tracker.view(parent.id);
+      const childView = await tracker.view(child.id);
+      expect("status" in parentView && parentView.status).toBe("done");
+      expect("status" in childView && childView.status).toBe("in-progress");
     });
   });
 
@@ -818,10 +812,11 @@ describe("Tracker", () => {
       // History — should have creation + initial update + our update
       const history = await tracker.history(id);
       if (Array.isArray(history)) {
-        expect(history).toHaveLength(3);
+        expect(history).toHaveLength(4);
         expect(history[0].type).toBe("creation");
-        expect(history[1].type).toBe("update");
+        expect(history[1].type).toBe("level-assigned");
         expect(history[2].type).toBe("update");
+        expect(history[3].type).toBe("update");
       }
     });
   });
@@ -852,6 +847,8 @@ describe("Tracker", () => {
         const result = await tracker.usersRegister("Alice");
 
         expect(result.result).toBe("OK");
+
+
         if (result.result === "OK") {
           expect(result.name).toBe("alice");
           expect(result.token).toMatch(/^tk_[a-z0-9]{8}$/);
@@ -863,6 +860,9 @@ describe("Tracker", () => {
         const result = await tracker.usersRegister("alice");
 
         expect(result.result).toBe("USER_ALREADY_EXISTS");
+
+
+        expect(result.exitCode).toBe(8);
         if (result.result === "USER_ALREADY_EXISTS") {
           expect(result.message).toContain("alice");
         }
@@ -872,6 +872,9 @@ describe("Tracker", () => {
         const result = await tracker.usersRegister("anonymous");
 
         expect(result.result).toBe("USER_ALREADY_EXISTS");
+
+
+        expect(result.exitCode).toBe(8);
         if (result.result === "USER_ALREADY_EXISTS") {
           expect(result.message).toContain("anonymous");
         }
@@ -894,6 +897,9 @@ describe("Tracker", () => {
         const result = await tracker.usersRegister("ALICE");
 
         expect(result.result).toBe("USER_ALREADY_EXISTS");
+
+
+        expect(result.exitCode).toBe(8);
       });
     });
 
@@ -940,6 +946,9 @@ describe("Tracker", () => {
         const result = await tracker.usersRevoke("nonexistent");
 
         expect(result.result).toBe("USER_NOT_FOUND");
+
+
+        expect(result.exitCode).toBe(9);
         if (result.result === "USER_NOT_FOUND") {
           expect(result.message).toContain("nonexistent");
         }
@@ -982,6 +991,9 @@ describe("Tracker", () => {
         const result = await tracker.usersRegenerate("bob");
 
         expect(result.result).toBe("INVALID_TOKEN");
+
+
+        expect(result.exitCode).toBe(3);
         if (result.result === "INVALID_TOKEN") {
           expect(result.message).toBeTruthy();
         }
@@ -993,6 +1005,8 @@ describe("Tracker", () => {
         // (anonymous === anonymous) but "anonymous" is never in users list.
         const result = await tracker.usersRegenerate("anonymous");
         expect(result.result).toBe("USER_NOT_FOUND");
+
+        expect(result.exitCode).toBe(9);
       });
 
       test("persists new token to users.json", async () => {
@@ -1076,32 +1090,28 @@ describe("Tracker", () => {
       expect(result).toBeInstanceOf(AgentrackError);
       if (result instanceof AgentrackError) {
         expect(result.result).toBe("TOKEN_REQUIRED");
+
+        expect(result.exitCode).toBe(2);
       }
     });
 
     test("strict mode: list without token throws TOKEN_REQUIRED", async () => {
       setAuthMode("strict");
-      try {
-        await tracker.list();
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("TOKEN_REQUIRED");
-        expect(e.exitCode).toBe(2);
-      }
+      const result = await tracker.list();
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result.result).toBe("TOKEN_REQUIRED");
+      expect(result.exitCode).toBe(2);
     });
 
     test("strict mode: view without token throws TOKEN_REQUIRED", async () => {
       setAuthMode("strict");
-      try {
-        await tracker.view("any1234567");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("TOKEN_REQUIRED");
-      }
+      const result = await tracker.view("any1234567");
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result.result).toBe("TOKEN_REQUIRED");
+
+      expect(result.exitCode).toBe(2);
     });
 
     test("with valid token: create uses author from token", async () => {
@@ -1217,6 +1227,8 @@ describe("Tracker", () => {
       expect(result).toBeInstanceOf(AgentrackError);
       if (result instanceof AgentrackError) {
         expect(result.result).toBe("TOKEN_REQUIRED");
+
+        expect(result.exitCode).toBe(2);
       }
     });
 
@@ -1233,6 +1245,8 @@ describe("Tracker", () => {
       expect(result).toBeInstanceOf(AgentrackError);
       if (result instanceof AgentrackError) {
         expect(result.result).toBe("TOKEN_REQUIRED");
+
+        expect(result.exitCode).toBe(2);
       }
     });
 
@@ -1255,14 +1269,12 @@ describe("Tracker", () => {
       if (!("id" in created)) throw new Error("Create failed");
 
       setAuthMode("strict");
-      try {
-        await tracker.commentsList(created.id);
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("TOKEN_REQUIRED");
-      }
+      const result = await tracker.commentsList(created.id);
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result.result).toBe("TOKEN_REQUIRED");
+
+      expect(result.exitCode).toBe(2);
     });
 
     test("with valid token: commentsAdd uses author from token", async () => {
@@ -1372,21 +1384,19 @@ describe("Tracker", () => {
       const result = await tracker.commentsAdd(created.id, { content: "Hello world" });
 
       expect(result.result).toBe("OK");
+
+
       if (result.result === "OK") {
         expect(result.commentId).toHaveLength(10);
       }
     });
 
     test("add comment to non-existent issue throws NOT_FOUND", async () => {
-      try {
-        await tracker.commentsAdd("missing12345", { content: "Hello" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.commentsAdd("missing12345", { content: "Hello" });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_FOUND");
         expect(e.exitCode).toBe(5);
-      }
     });
 
     test("update comment appends comment-update event", async () => {
@@ -1428,15 +1438,11 @@ describe("Tracker", () => {
       const created = await tracker.create({ title: "Comment Test" });
       if (!("id" in created)) throw new Error("Create failed");
 
-      try {
-        await tracker.commentsUpdate(created.id, "fake000000", { content: "Nope" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.commentsUpdate(created.id, "fake000000", { content: "Nope" });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("COMMENT_NOT_FOUND");
         expect(e.exitCode).toBe(7);
-      }
     });
 
     test("update deleted comment throws COMMENT_NOT_FOUND", async () => {
@@ -1448,14 +1454,12 @@ describe("Tracker", () => {
 
       await tracker.commentsDelete(created.id, addResult.commentId);
 
-      try {
-        await tracker.commentsUpdate(created.id, addResult.commentId, { content: "Nope" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.commentsUpdate(created.id, addResult.commentId, { content: "Nope" });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("COMMENT_NOT_FOUND");
-      }
+
+        expect(e.exitCode).toBe(7);
     });
 
     test("delete comment excludes it from commentsList", async () => {
@@ -1478,15 +1482,11 @@ describe("Tracker", () => {
       const created = await tracker.create({ title: "Comment Test" });
       if (!("id" in created)) throw new Error("Create failed");
 
-      try {
-        await tracker.commentsDelete(created.id, "fake000000");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.commentsDelete(created.id, "fake000000");
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("COMMENT_NOT_FOUND");
         expect(e.exitCode).toBe(7);
-      }
     });
 
     test("double delete throws COMMENT_NOT_FOUND on second delete", async () => {
@@ -1498,14 +1498,12 @@ describe("Tracker", () => {
 
       await tracker.commentsDelete(created.id, addResult.commentId);
 
-      try {
-        await tracker.commentsDelete(created.id, addResult.commentId);
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.commentsDelete(created.id, addResult.commentId);
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("COMMENT_NOT_FOUND");
-      }
+
+        expect(e.exitCode).toBe(7);
     });
 
     test("comments list returns comments in creation order", async () => {
@@ -1553,15 +1551,11 @@ describe("Tracker", () => {
     });
 
     test("comments on non-existent issue throws NOT_FOUND", async () => {
-      try {
-        await tracker.commentsList("missing12345");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.commentsList("missing12345");
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_FOUND");
         expect(e.exitCode).toBe(5);
-      }
     });
 
     test("comments on missing file throws ISSUE_MISSING", async () => {
@@ -1571,30 +1565,22 @@ describe("Tracker", () => {
       const issuePath = join(testDir, ".agentrack", "issues", `${created.id}.json`);
       unlinkSync(issuePath);
 
-      try {
-        await tracker.commentsList(created.id);
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.commentsList(created.id);
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("ISSUE_MISSING");
         expect(e.exitCode).toBe(6);
-      }
     });
 
     test("COMMENT_NOT_FOUND has exitCode 7", async () => {
       const created = await tracker.create({ title: "Test" });
       if (!("id" in created)) throw new Error("Create failed");
 
-      try {
-        await tracker.commentsUpdate(created.id, "fake000000", { content: "Nope" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.commentsUpdate(created.id, "fake000000", { content: "Nope" });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("COMMENT_NOT_FOUND");
         expect(e.exitCode).toBe(7);
-      }
     });
 
     test("commentsAdd uses author param when provided", async () => {
@@ -1643,15 +1629,11 @@ describe("Tracker", () => {
       );
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.commentsAdd("missing12345", { content: "Hello" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await uninitTracker.commentsAdd("missing12345", { content: "Hello" });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_INITIALIZED");
         expect(e.exitCode).toBe(1);
-      }
       rmSync(uninitDir, { recursive: true, force: true });
     });
 
@@ -1662,14 +1644,12 @@ describe("Tracker", () => {
       );
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.commentsUpdate("missing12345", "fake000000", { content: "Hello" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await uninitTracker.commentsUpdate("missing12345", "fake000000", { content: "Hello" });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_INITIALIZED");
-      }
+
+        expect(e.exitCode).toBe(1);
       rmSync(uninitDir, { recursive: true, force: true });
     });
 
@@ -1680,14 +1660,12 @@ describe("Tracker", () => {
       );
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.commentsDelete("missing12345", "fake000000");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await uninitTracker.commentsDelete("missing12345", "fake000000");
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_INITIALIZED");
-      }
+
+        expect(e.exitCode).toBe(1);
       rmSync(uninitDir, { recursive: true, force: true });
     });
 
@@ -1698,18 +1676,16 @@ describe("Tracker", () => {
       );
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.commentsList("missing12345");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await uninitTracker.commentsList("missing12345");
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_INITIALIZED");
-      }
+
+        expect(e.exitCode).toBe(1);
       rmSync(uninitDir, { recursive: true, force: true });
     });
 
-    test("commentsUpdate throws ISSUE_MISSING when file is deleted", async () => {
+    test("commentsUpdate rejects invalid authoritative state when file is deleted", async () => {
       const created = await tracker.create({ title: "Comment Test" });
       if (!("id" in created)) throw new Error("Create failed");
 
@@ -1720,18 +1696,15 @@ describe("Tracker", () => {
       const issuePath = join(testDir, ".agentrack", "issues", `${created.id}.json`);
       unlinkSync(issuePath);
 
-      try {
-        await tracker.commentsUpdate(created.id, addResult.commentId, { content: "Updated" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.commentsUpdate(created.id, addResult.commentId, { content: "Updated" });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
-        expect(e.result).toBe("ISSUE_MISSING");
-        expect(e.exitCode).toBe(6);
-      }
+        expect(e.result).toBe("INVALID_STATE");
+        expect(e.exitCode).toBe(15);
+        expect(e.message).toContain(`missing issue files for indexed IDs [${created.id}]`);
     });
 
-    test("commentsDelete throws ISSUE_MISSING when file is deleted", async () => {
+    test("commentsDelete rejects invalid authoritative state when file is deleted", async () => {
       const created = await tracker.create({ title: "Comment Test" });
       if (!("id" in created)) throw new Error("Create failed");
 
@@ -1742,49 +1715,40 @@ describe("Tracker", () => {
       const issuePath = join(testDir, ".agentrack", "issues", `${created.id}.json`);
       unlinkSync(issuePath);
 
-      try {
-        await tracker.commentsDelete(created.id, addResult.commentId);
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.commentsDelete(created.id, addResult.commentId);
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
-        expect(e.result).toBe("ISSUE_MISSING");
-        expect(e.exitCode).toBe(6);
-      }
+        expect(e.result).toBe("INVALID_STATE");
+        expect(e.exitCode).toBe(15);
+        expect(e.message).toContain(`missing issue files for indexed IDs [${created.id}]`);
     });
 
     test("commentsAdd throws NOT_FOUND for issue in index but missing file", async () => {
       // This tests the findEntry returning null path
-      try {
-        await tracker.commentsAdd("missing12345", { content: "Hello" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.commentsAdd("missing12345", { content: "Hello" });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_FOUND");
-      }
+
+        expect(e.exitCode).toBe(5);
     });
 
     test("commentsDelete on non-existent issue throws NOT_FOUND", async () => {
-      try {
-        await tracker.commentsDelete("missing12345", "fake000000");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.commentsDelete("missing12345", "fake000000");
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_FOUND");
-      }
+
+        expect(e.exitCode).toBe(5);
     });
 
     test("commentsUpdate on non-existent issue throws NOT_FOUND", async () => {
-      try {
-        await tracker.commentsUpdate("missing12345", "fake000000", { content: "Hello" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.commentsUpdate("missing12345", "fake000000", { content: "Hello" });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_FOUND");
-      }
+
+        expect(e.exitCode).toBe(5);
     });
   });
 
@@ -1817,31 +1781,26 @@ describe("Tracker", () => {
     });
 
     test("creates issue under non-existent parent — NOT_FOUND", async () => {
-      try {
-        await tracker.create({ title: "Child", parentId: "missing12345" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.create({ title: "Child", parentId: "missing12345" });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_FOUND");
-        expect(e.message).toBe("Parent issue `missing12345` not found in index.");
+
         expect(e.exitCode).toBe(5);
-      }
+        expect(e.message).toBe("Parent issue `missing12345` not found in index.");
     });
 
-    test("creates issue under closed parent — HIERARCHY_CONSTRAINT", async () => {
+    test("creates issue under closed parent without changing parent status", async () => {
       const parent = await tracker.create({ title: "Parent", status: "closed" });
       if (!("id" in parent)) throw new Error("Parent create failed");
 
-      try {
-        await tracker.create({ title: "Child", parentId: parent.id });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("HIERARCHY_CONSTRAINT");
-        expect(e.exitCode).toBe(12);
-      }
+      const child = await tracker.create({ title: "Child", parentId: parent.id });
+      if (!("id" in child)) throw new Error("Child create failed");
+
+      const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
+      expect(index.childrenOf[parent.id]).toEqual([child.id]);
+      const parentView = await tracker.view(parent.id);
+      expect("status" in parentView && parentView.status).toBe("closed");
     });
 
     test("creates issue under done parent — allowed", async () => {
@@ -1865,20 +1824,21 @@ describe("Tracker", () => {
       await tracker.init();
     });
 
-    test("parent → done with in-progress child — HIERARCHY_CONSTRAINT", async () => {
+    test("parent → done with in-progress child — child is unchanged", async () => {
       const parent = await tracker.create({ title: "Parent" });
       if (!("id" in parent)) throw new Error("Parent create failed");
-      await tracker.create({ title: "Child", parentId: parent.id, status: "in-progress" });
+      const child = await tracker.create({
+        title: "Child",
+        parentId: parent.id,
+        status: "in-progress",
+      });
+      if (!("id" in child)) throw new Error("Child create failed");
 
-      try {
-        await tracker.update(parent.id, { status: "done" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("HIERARCHY_CONSTRAINT");
-        expect(e.exitCode).toBe(12);
-      }
+      await tracker.update(parent.id, { status: "done" });
+      const parentView = await tracker.view(parent.id);
+      const childView = await tracker.view(child.id);
+      expect("status" in parentView && parentView.status).toBe("done");
+      expect("status" in childView && childView.status).toBe("in-progress");
     });
 
     test("parent → done with all children done/closed — OK", async () => {
@@ -1891,7 +1851,7 @@ describe("Tracker", () => {
       expect(result).toEqual({ result: "OK" });
     });
 
-    test("parent → closed with done children — children auto-closed", async () => {
+    test("parent → closed with done children — child remains unchanged", async () => {
       const parent = await tracker.create({ title: "Parent", status: "done" });
       if (!("id" in parent)) throw new Error("Parent create failed");
       const child = await tracker.create({ title: "Child", parentId: parent.id, status: "done" });
@@ -1899,44 +1859,30 @@ describe("Tracker", () => {
 
       await tracker.update(parent.id, { status: "closed" });
 
-      // Verify child was auto-closed
+      // Parent updates are explicit: the child remains done and gets no event.
       const childView = await tracker.view(child.id);
-      if ("status" in childView) {
-        expect(childView.status).toBe("closed");
-      }
-
-      // Verify system event in child's history
+      expect("status" in childView && childView.status).toBe("done");
       const history = await tracker.history(child.id);
-      if (Array.isArray(history)) {
-        const lastEvent = history[history.length - 1];
-        expect(lastEvent.type).toBe("update");
-        if (lastEvent.type === "update") {
-          expect(lastEvent.author).toBe("system");
-          expect(lastEvent.content.status).toBe("closed");
-          expect(lastEvent.content.reason).toBe("auto-closed: parent closed");
-        }
-      }
+      expect(Array.isArray(history) && history).toHaveLength(3);
 
-      // Verify index reflects child in closed array
       const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
-      expect(index.open).toHaveLength(0);
-      expect(index.closed).toHaveLength(2);
+      expect(index.open).toHaveLength(1);
+      expect(index.closed).toHaveLength(1);
     });
 
-    test("parent → closed with in-progress child — HIERARCHY_CONSTRAINT", async () => {
+    test("parent → closed with in-progress child — child is unchanged", async () => {
       const parent = await tracker.create({ title: "Parent" });
       if (!("id" in parent)) throw new Error("Parent create failed");
-      await tracker.create({ title: "Child", parentId: parent.id, status: "in-progress" });
+      const child = await tracker.create({
+        title: "Child",
+        parentId: parent.id,
+        status: "in-progress",
+      });
+      if (!("id" in child)) throw new Error("Child create failed");
 
-      try {
-        await tracker.update(parent.id, { status: "closed" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("HIERARCHY_CONSTRAINT");
-        expect(e.exitCode).toBe(12);
-      }
+      await tracker.update(parent.id, { status: "closed" });
+      const childView = await tracker.view(child.id);
+      expect("status" in childView && childView.status).toBe("in-progress");
     });
 
     test("parent → closed with already-closed children — no double-close event", async () => {
@@ -1958,7 +1904,7 @@ describe("Tracker", () => {
       }
     });
 
-    test("parent → closed with mix of done and closed children — only done auto-closed", async () => {
+    test("parent → closed with mix of done and closed children — children unchanged", async () => {
       const parent = await tracker.create({ title: "Parent", status: "done" });
       if (!("id" in parent)) throw new Error("Parent create failed");
       const doneChild = await tracker.create({
@@ -1980,11 +1926,11 @@ describe("Tracker", () => {
 
       await tracker.update(parent.id, { status: "closed" });
 
-      // Done child should be auto-closed
+      // Neither child's status is implicitly mutated.
       const doneView = await tracker.view(doneChild.id);
-      if ("status" in doneView) {
-        expect(doneView.status).toBe("closed");
-      }
+      expect("status" in doneView && doneView.status).toBe("done");
+      const closedView = await tracker.view(closedChild.id);
+      expect("status" in closedView && closedView.status).toBe("closed");
 
       // Closed child should NOT get extra event
       const closedHistoryAfter = await tracker.history(closedChild.id);
@@ -1993,7 +1939,7 @@ describe("Tracker", () => {
       }
     });
 
-    test("recursive cascade: grandchild also auto-closed", async () => {
+    test("closing parent does not cascade to descendants", async () => {
       const grandparent = await tracker.create({ title: "Grandparent", status: "done" });
       if (!("id" in grandparent)) throw new Error("Grandparent create failed");
       const parent = await tracker.create({
@@ -2011,22 +1957,14 @@ describe("Tracker", () => {
 
       await tracker.update(grandparent.id, { status: "closed" });
 
-      // Parent should be auto-closed
       const parentView = await tracker.view(parent.id);
-      if ("status" in parentView) {
-        expect(parentView.status).toBe("closed");
-      }
-
-      // Grandchild should be auto-closed recursively
       const grandchildView = await tracker.view(grandchild.id);
-      if ("status" in grandchildView) {
-        expect(grandchildView.status).toBe("closed");
-      }
+      expect("status" in parentView && parentView.status).toBe("done");
+      expect("status" in grandchildView && grandchildView.status).toBe("done");
 
-      // Verify all in closed array
       const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
-      expect(index.open).toHaveLength(0);
-      expect(index.closed).toHaveLength(3);
+      expect(index.open).toHaveLength(2);
+      expect(index.closed).toHaveLength(1);
     });
   });
 
@@ -2038,7 +1976,7 @@ describe("Tracker", () => {
       await tracker.init();
     });
 
-    test("child → in-progress when parent is idea — parent auto-promoted", async () => {
+    test("child → in-progress when parent is idea — parent is unchanged", async () => {
       const parent = await tracker.create({ title: "Parent", status: "idea" });
       if (!("id" in parent)) throw new Error("Parent create failed");
       const child = await tracker.create({ title: "Child", parentId: parent.id, status: "todo" });
@@ -2047,21 +1985,9 @@ describe("Tracker", () => {
       await tracker.update(child.id, { status: "in-progress" });
 
       const parentView = await tracker.view(parent.id);
-      if ("status" in parentView) {
-        expect(parentView.status).toBe("in-progress");
-      }
-
-      // Verify system event in parent's history
+      expect("status" in parentView && parentView.status).toBe("idea");
       const history = await tracker.history(parent.id);
-      if (Array.isArray(history)) {
-        const lastEvent = history[history.length - 1];
-        expect(lastEvent.type).toBe("update");
-        if (lastEvent.type === "update") {
-          expect(lastEvent.author).toBe("system");
-          expect(lastEvent.content.status).toBe("in-progress");
-          expect(lastEvent.content.reason).toBe("auto-promoted to 'in-progress': child advanced to 'in-progress'");
-        }
-      }
+      expect(Array.isArray(history) && history).toHaveLength(3);
     });
 
     test("child → done when parent is in-progress — parent stays at in-progress (cap)", async () => {
@@ -2088,7 +2014,7 @@ describe("Tracker", () => {
       }
     });
 
-    test("multi-level: grandchild → done → child promoted → parent promoted", async () => {
+    test("multi-level: grandchild status update does not promote ancestors", async () => {
       const grandparent = await tracker.create({ title: "Grandparent", status: "idea" });
       if (!("id" in grandparent)) throw new Error("Grandparent create failed");
       const parent = await tracker.create({
@@ -2106,17 +2032,10 @@ describe("Tracker", () => {
 
       await tracker.update(grandchild.id, { status: "done" });
 
-      // Parent should be auto-promoted to in-progress (capped)
       const parentView = await tracker.view(parent.id);
-      if ("status" in parentView) {
-        expect(parentView.status).toBe("in-progress");
-      }
-
-      // Grandparent should be auto-promoted to in-progress (capped)
       const grandparentView = await tracker.view(grandparent.id);
-      if ("status" in grandparentView) {
-        expect(grandparentView.status).toBe("in-progress");
-      }
+      expect("status" in parentView && parentView.status).toBe("idea");
+      expect("status" in grandparentView && grandparentView.status).toBe("idea");
     });
 
     test("child → done when parent already done — no promotion", async () => {
@@ -2191,7 +2110,7 @@ describe("Tracker", () => {
       }
     });
 
-    test("update parentId to closed parent — HIERARCHY_CONSTRAINT", async () => {
+    test("update parentId to closed parent — parent status remains independent", async () => {
       const oldParent = await tracker.create({ title: "Old Parent" });
       if (!("id" in oldParent)) throw new Error("Old parent create failed");
       const newParent = await tracker.create({ title: "New Parent", status: "closed" });
@@ -2199,52 +2118,42 @@ describe("Tracker", () => {
       const child = await tracker.create({ title: "Child", parentId: oldParent.id });
       if (!("id" in child)) throw new Error("Child create failed");
 
-      try {
-        await tracker.update(child.id, { parentId: newParent.id });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("HIERARCHY_CONSTRAINT");
-        expect(e.exitCode).toBe(12);
-      }
+      await tracker.update(child.id, { parentId: newParent.id });
+      const childView = await tracker.view(child.id);
+      expect("parentId" in childView && childView.parentId).toBe(newParent.id);
+      const parentView = await tracker.view(newParent.id);
+      expect("status" in parentView && parentView.status).toBe("closed");
     });
 
     test("update parentId to non-existent parent — NOT_FOUND", async () => {
       const child = await tracker.create({ title: "Child" });
       if (!("id" in child)) throw new Error("Child create failed");
 
-      try {
-        await tracker.update(child.id, { parentId: "missing12345" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.update(child.id, { parentId: "missing12345" });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_FOUND");
         expect(e.exitCode).toBe(5);
-      }
     });
 
-    test("detach (parentId = null) — removed from childrenOf", async () => {
+    test("detach of a non-root issue is rejected to preserve depth", async () => {
       const parent = await tracker.create({ title: "Parent" });
       if (!("id" in parent)) throw new Error("Parent create failed");
       const child = await tracker.create({ title: "Child", parentId: parent.id });
       if (!("id" in child)) throw new Error("Child create failed");
 
-      await tracker.update(child.id, { parentId: null });
-
-      // Verify childrenOf updated
+      const result = await tracker.update(child.id, { parentId: null });
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result.result).toBe("HIERARCHY_CONSTRAINT");
+      expect(result.exitCode).toBe(12);
       const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
-      expect(index.childrenOf[parent.id]).toBeUndefined();
-
-      // Verify child's parentId is null
+      expect(index.childrenOf[parent.id]).toEqual([child.id]);
       const childView = await tracker.view(child.id);
-      if ("parentId" in childView) {
-        expect(childView.parentId).toBeNull();
-      }
+      if ("parentId" in childView) expect(childView.parentId).toBe(parent.id);
     });
 
-    test("reparent with upward constraint — parent auto-promoted", async () => {
+    test("reparenting does not promote the new parent", async () => {
       const oldParent = await tracker.create({ title: "Old Parent", status: "done" });
       if (!("id" in oldParent)) throw new Error("Old parent create failed");
       const newParent = await tracker.create({ title: "New Parent", status: "todo" });
@@ -2258,25 +2167,13 @@ describe("Tracker", () => {
 
       await tracker.update(child.id, { parentId: newParent.id });
 
-      // New parent should be auto-promoted to in-progress (capped)
       const newParentView = await tracker.view(newParent.id);
-      if ("status" in newParentView) {
-        expect(newParentView.status).toBe("in-progress");
-      }
-
-      // Verify system event in new parent's history
+      expect("status" in newParentView && newParentView.status).toBe("todo");
       const history = await tracker.history(newParent.id);
-      if (Array.isArray(history)) {
-        const lastEvent = history[history.length - 1];
-        expect(lastEvent.type).toBe("update");
-        if (lastEvent.type === "update") {
-          expect(lastEvent.author).toBe("system");
-          expect(lastEvent.content.status).toBe("in-progress");
-        }
-      }
+      expect(Array.isArray(history) && history).toHaveLength(3);
     });
 
-    test("reparent from null (root) to parent — childrenOf updated", async () => {
+    test("reparenting a root under a parent is rejected because it changes depth", async () => {
       const parent = await tracker.create({ title: "Parent" });
       if (!("id" in parent)) throw new Error("Parent create failed");
       const child = await tracker.create({ title: "Orphan" });
@@ -2288,17 +2185,15 @@ describe("Tracker", () => {
         expect(childViewBefore.parentId).toBeNull();
       }
 
-      await tracker.update(child.id, { parentId: parent.id });
-
-      // Verify childrenOf updated
+      const result = await tracker.update(child.id, { parentId: parent.id });
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result.result).toBe("HIERARCHY_CONSTRAINT");
+      expect(result.exitCode).toBe(12);
       const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
-      expect(index.childrenOf[parent.id]).toEqual([child.id]);
-
-      // Verify child's parentId
+      expect(index.childrenOf[parent.id]).toBeUndefined();
       const childViewAfter = await tracker.view(child.id);
-      if ("parentId" in childViewAfter) {
-        expect(childViewAfter.parentId).toBe(parent.id);
-      }
+      if ("parentId" in childViewAfter) expect(childViewAfter.parentId).toBeNull();
     });
 
     test("parentId update to same value — no changes", async () => {
@@ -2391,15 +2286,11 @@ describe("Tracker", () => {
       await tracker.blockagesAdd(issueA.id, { blockerIds: [issueB.id] });
 
       // Try to add B blocked by A → should detect cycle
-      try {
-        await tracker.blockagesAdd(issueB.id, { blockerIds: [issueA.id] });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.blockagesAdd(issueB.id, { blockerIds: [issueA.id] });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("BLOCKAGE_CYCLE");
         expect(e.exitCode).toBe(11);
-      }
 
       // Verify no side effects: B should NOT be in blockedBy for A
       const deps = JSON.parse(
@@ -2420,14 +2311,12 @@ describe("Tracker", () => {
       await tracker.blockagesAdd(issueB.id, { blockerIds: [issueC.id] });
 
       // Try C blocked by A → cycle (C→B→A→... back to C)
-      try {
-        await tracker.blockagesAdd(issueC.id, { blockerIds: [issueA.id] });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.blockagesAdd(issueC.id, { blockerIds: [issueA.id] });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("BLOCKAGE_CYCLE");
-      }
+
+        expect(e.exitCode).toBe(11);
 
       // Verify C has no blockages
       const deps = JSON.parse(
@@ -2440,30 +2329,22 @@ describe("Tracker", () => {
       const blocker = await tracker.create({ title: "Blocker" });
       if (!("id" in blocker)) throw new Error("Create failed");
 
-      try {
-        await tracker.blockagesAdd("missing12345", { blockerIds: [blocker.id] });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.blockagesAdd("missing12345", { blockerIds: [blocker.id] });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_FOUND");
         expect(e.exitCode).toBe(5);
-      }
     });
 
     test("blockagesAdd NOT_FOUND for blockerId", async () => {
       const blocked = await tracker.create({ title: "Blocked" });
       if (!("id" in blocked)) throw new Error("Create failed");
 
-      try {
-        await tracker.blockagesAdd(blocked.id, { blockerIds: ["missing12345"] });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.blockagesAdd(blocked.id, { blockerIds: ["missing12345"] });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_FOUND");
         expect(e.exitCode).toBe(5);
-      }
     });
 
     test("blockagesResolve: marks as resolved in both maps, appends events", async () => {
@@ -2502,14 +2383,12 @@ describe("Tracker", () => {
     });
 
     test("blockagesResolve NOT_FOUND for blockedId", async () => {
-      try {
-        await tracker.blockagesResolve("missing12345", { blockerIds: ["blocker123"] });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.blockagesResolve("missing12345", { blockerIds: ["blocker123"] });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_FOUND");
-      }
+
+        expect(e.exitCode).toBe(5);
     });
 
     test("blockagesDelete: removes from both maps, appends events", async () => {
@@ -2537,14 +2416,12 @@ describe("Tracker", () => {
     });
 
     test("blockagesDelete NOT_FOUND for blockedId", async () => {
-      try {
-        await tracker.blockagesDelete("missing12345", { blockerIds: ["blocker123"] });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.blockagesDelete("missing12345", { blockerIds: ["blocker123"] });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_FOUND");
-      }
+
+        expect(e.exitCode).toBe(5);
     });
 
     test("blockagesList: returns both blockedBy and blocks", async () => {
@@ -2591,17 +2468,15 @@ describe("Tracker", () => {
     });
 
     test("blockagesList NOT_FOUND for missing issue", async () => {
-      try {
-        await tracker.blockagesList("missing12345");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.blockagesList("missing12345");
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_FOUND");
-      }
+
+        expect(e.exitCode).toBe(5);
     });
 
-    test("Auto-resolution: issue set to done → active blocks auto-resolved with system events", async () => {
+    test("setting blocker to done does not resolve blockages implicitly", async () => {
       const blocked = await tracker.create({ title: "Blocked" });
       const blocker = await tracker.create({ title: "Blocker" });
       if (!("id" in blocked) || !("id" in blocker)) throw new Error("Create failed");
@@ -2611,25 +2486,18 @@ describe("Tracker", () => {
       // Transition blocker to done
       await tracker.update(blocker.id, { status: "done" });
 
-      // Verify deps are resolved
       const deps = JSON.parse(
         readFileSync(join(testDir, ".agentrack", "dependencies.json"), "utf-8"),
       );
-      expect(deps.blockedBy[blocked.id][0].status).toBe("resolved");
-      expect(deps.blocks[blocker.id][0].status).toBe("resolved");
-
-      // Verify system event in blocked issue
+      expect(deps.blockedBy[blocked.id][0].status).toBe("active");
+      expect(deps.blocks[blocker.id][0].status).toBe("active");
       const blockedEvents = JSON.parse(
         readFileSync(join(testDir, ".agentrack", "issues", `${blocked.id}.json`), "utf-8"),
       );
-      const autoEvent = blockedEvents[blockedEvents.length - 1];
-      expect(autoEvent.type).toBe("blockage-resolved");
-      expect(autoEvent.author).toBe("system");
-      expect(autoEvent.content.blockerId).toBe(blocker.id);
-      expect(autoEvent.content.reason).toContain("transitioned to done");
+      expect(blockedEvents.at(-1).type).toBe("blockage-added");
     });
 
-    test("Auto-resolution: issue set to closed → active blocks auto-resolved", async () => {
+    test("setting blocker to closed does not resolve blockages implicitly", async () => {
       const blocked = await tracker.create({ title: "Blocked" });
       const blocker = await tracker.create({ title: "Blocker", status: "done" });
       if (!("id" in blocked) || !("id" in blocker)) throw new Error("Create failed");
@@ -2641,15 +2509,12 @@ describe("Tracker", () => {
       const deps = JSON.parse(
         readFileSync(join(testDir, ".agentrack", "dependencies.json"), "utf-8"),
       );
-      expect(deps.blockedBy[blocked.id][0].status).toBe("resolved");
+      expect(deps.blockedBy[blocked.id][0].status).toBe("active");
 
       const blockedEvents = JSON.parse(
         readFileSync(join(testDir, ".agentrack", "issues", `${blocked.id}.json`), "utf-8"),
       );
-      const autoEvent = blockedEvents[blockedEvents.length - 1];
-      expect(autoEvent.type).toBe("blockage-resolved");
-      expect(autoEvent.author).toBe("system");
-      expect(autoEvent.content.reason).toContain("transitioned to closed");
+      expect(blockedEvents.at(-1).type).toBe("blockage-added");
     });
 
     test("Auto-resolution: no active blocks → no events appended", async () => {
@@ -2666,7 +2531,7 @@ describe("Tracker", () => {
       expect(Object.keys(deps.blocks)).toHaveLength(0);
     });
 
-    test("Auto-resolution: only resolves active blocks, not already resolved", async () => {
+    test("blocker status update leaves active and resolved blockages unchanged", async () => {
       const blocked1 = await tracker.create({ title: "Blocked 1" });
       const blocked2 = await tracker.create({ title: "Blocked 2" });
       const blocker = await tracker.create({ title: "Blocker" });
@@ -2694,13 +2559,16 @@ describe("Tracker", () => {
       );
       expect(blocked1EventsAfter).toHaveLength(blocked1EventCount);
 
-      // blocked2 should have auto-resolve event
+      // blocked2's active blockage also remains unchanged.
       const blocked2Events = JSON.parse(
         readFileSync(join(testDir, ".agentrack", "issues", `${blocked2.id}.json`), "utf-8"),
       );
-      const autoEvent = blocked2Events[blocked2Events.length - 1];
-      expect(autoEvent.type).toBe("blockage-resolved");
-      expect(autoEvent.author).toBe("system");
+      expect(blocked2Events.at(-1).type).toBe("blockage-added");
+      const deps = JSON.parse(
+        readFileSync(join(testDir, ".agentrack", "dependencies.json"), "utf-8"),
+      );
+      expect(deps.blockedBy[blocked1.id][0].status).toBe("resolved");
+      expect(deps.blockedBy[blocked2.id][0].status).toBe("active");
     });
 
     test("Impact score in list sort: issues sorted by priority → impact → age", async () => {
@@ -2737,14 +2605,12 @@ describe("Tracker", () => {
       );
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.blockagesAdd("missing12345", { blockerIds: ["blocker123"] });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await uninitTracker.blockagesAdd("missing12345", { blockerIds: ["blocker123"] });
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_INITIALIZED");
-      }
+
+        expect(e.exitCode).toBe(1);
       rmSync(uninitDir, { recursive: true, force: true });
     });
 
@@ -2755,14 +2621,12 @@ describe("Tracker", () => {
       );
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.blockagesList("missing12345");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await uninitTracker.blockagesList("missing12345");
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("NOT_INITIALIZED");
-      }
+
+        expect(e.exitCode).toBe(1);
       rmSync(uninitDir, { recursive: true, force: true });
     });
   });
@@ -2826,6 +2690,8 @@ describe("Tracker", () => {
       expect(result).toBeInstanceOf(AgentrackError);
       if (result instanceof AgentrackError) {
         expect(result.result).toBe("TOKEN_REQUIRED");
+
+        expect(result.exitCode).toBe(2);
       }
     });
 
@@ -2842,6 +2708,8 @@ describe("Tracker", () => {
       expect(result).toBeInstanceOf(AgentrackError);
       if (result instanceof AgentrackError) {
         expect(result.result).toBe("TOKEN_REQUIRED");
+
+        expect(result.exitCode).toBe(2);
       }
     });
 
@@ -2866,15 +2734,11 @@ describe("Tracker", () => {
       if (!("id" in issue)) throw new Error("Create failed");
 
       setAuthMode("strict");
-      try {
-        await tracker.blockagesList(issue.id);
-        expect.unreachable("Should have thrown");
-      } catch (err) {
+      const err = await tracker.blockagesList(issue.id);
         expect(err).toBeInstanceOf(AgentrackError);
         const e = err as AgentrackError;
         expect(e.result).toBe("TOKEN_REQUIRED");
         expect(e.exitCode).toBe(2);
-      }
     });
 
     test("strict mode: blockagesAdd without token returns TOKEN_REQUIRED", async () => {
@@ -2888,6 +2752,8 @@ describe("Tracker", () => {
       expect(result).toBeInstanceOf(AgentrackError);
       if (result instanceof AgentrackError) {
         expect(result.result).toBe("TOKEN_REQUIRED");
+
+        expect(result.exitCode).toBe(2);
       }
     });
 

@@ -2,7 +2,12 @@
 
 // Error class
 export { AgentrackError } from "./core/errors";
+export { withPublicErrors, withPublicErrorsAsync, UNEXPECTED_PUBLIC_ERROR } from "./core/public-errors";
 export { Tracker } from "./core/tracker";
+export type { RoadmapRecord, MilestoneRecord, MilestoneCreateInput, MilestoneUpdateInput, RemainingWorkResult } from "./core/roadmaps";
+export type { SessionReference, SessionReferenceInput } from "./core/session-references";
+export { dryRunMigration, applyMigration } from "./core/migration";
+export type { MigrationOptions, MigrationDryRunResult, MigrationApplyResult } from "./core/migration";
 // Branch configuration
 export {
   DEFAULT_BRANCH,
@@ -29,6 +34,9 @@ export {
   commitGitignoreChange,
   commitWorktreeData,
 } from "./core/worktree";
+// Local sync evidence; status reads do not perform Git/network operations.
+export { SyncStatusStore } from "./core/sync-status";
+export type { SyncStatus, SyncOperationEvidence, SyncRecordInput, SyncOutcome, RemoteObservation } from "./core/sync-status";
 // Resolution
 export { resolveTrackerDir } from "./core/resolution";
 // All data types
@@ -54,6 +62,9 @@ export type {
   IssueId,
   IssueProperties,
   IssueStatus,
+  LevelAssignedEvent,
+  LevelStatusConfig,
+  StatusCategory,
   MentionEntry,
   MentionResult,
   MentionsFile,
@@ -81,6 +92,8 @@ export type {
   CommentsListResult,
   CommentUpdateParams,
   CommentUpdateResult,
+  ConfigurationUpdateResult,
+  ConfigurationViewResult,
   CreateParams,
   CreateResult,
   EventsAddParams,
@@ -98,7 +111,6 @@ export type {
   MentionsRebuildResult,
   MentionsUnreadResult,
   MentionsViewResult,
-  NextResult,
   UpdateParams,
   UpdateResult,
   UsersListResult,

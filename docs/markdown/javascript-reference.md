@@ -9,7 +9,7 @@ npm install agentrack
 ```
 
 ```javascript
-import { Tracker } from "agentrack";
+import { AgentrackError, Tracker } from "agentrack";
 ```
 
 ## Tracker class
@@ -26,7 +26,7 @@ new Tracker(cwd?: string)
 |-----------|------|---------|-------------|
 | `cwd` | string | `process.cwd()` | Base directory for resolving `.agentrack/` |
 
-The constructor does not perform any I/O. It stores the `cwd` and resolves `.agentrack/` by walking up from that directory when methods are called.
+The constructor does not perform any I/O. It stores the `cwd` and resolves the tracker directory by walking up from that directory when methods are called. `Tracker.init()` initializes a plain local tracker directory; it does not create or mount a Git worktree. Unless a snippet checks its result, examples below assume the operation succeeds; public operations can return `AgentrackError`.
 
 ```javascript
 const tracker = new Tracker(); // uses process.cwd()
@@ -35,30 +35,34 @@ const tracker = new Tracker("/path/to/project"); // explicit path
 
 ### Setup
 
-#### `init()`
+#### `init(dirName?)`
 
-Initialize the agentrack tracker in the resolved directory.
+Initialize a plain local agentrack tracker directory. `dirName` optionally selects the directory name; the default is `.agentrack`. This does not initialize Git worktree storage.
 
 ```javascript
 const result = await tracker.init();
 ```
 
-**Return type:** `InitResult`
+**Return type:** `Promise<Extract<InitResult, { result: "OK" }> | AgentrackError>`
 
 ```typescript
-type InitResult =
-  | { result: "OK"; path: string }
-  | { result: "ALREADY_INITIALIZED"; path: string }
+type InitResult = { result: "OK"; path: string } | AgentrackError;
 ```
 
 **Example:**
 
 ```javascript
-const { result, path } = await tracker.init();
-if (result === "OK") {
-  console.log("Initialized at", path);
+const result = await tracker.init();
+if (result instanceof AgentrackError) {
+  console.error(result.result, result.message);
+} else {
+  console.log("Initialized at", result.path);
 }
 ```
+
+### Configuration
+
+`configurationView()` returns `ConfigurationViewResult` (`ConfigFile | AgentrackError`). `configurationUpdate(changes)` returns `ConfigurationUpdateResult` (`{ result: "OK" } | AgentrackError`). The update accepts `nestingLevels` and `levelStatuses`; status names are configurable per level, with categories `pending`, `ready`, and `closed`. Use the returned error check described below; do not assume configuration operations throw.
 
 ### Issues
 
@@ -67,7 +71,7 @@ if (result === "OK") {
 Create a new issue.
 
 ```javascript
-const { id } = await tracker.create({
+const created = await tracker.create({
   title: "Fix login bug",
   description: "SSO login returns 500 error",
   assignee: "alice",
@@ -76,6 +80,11 @@ const { id } = await tracker.create({
   priority: 2,
   parentId: null,
 });
+if (created instanceof AgentrackError) {
+  console.error(created.result, created.message);
+} else {
+  console.log("Created", created.id);
+}
 ```
 
 **Parameters:** `CreateParams`
@@ -134,7 +143,7 @@ List issues with optional filters. Returns items from the index (fast lookup).
 
 ```javascript
 const issues = await tracker.list({
-  status: "open",
+  statusCategory: "ready",
   assignee: "alice",
   tags: ["bug"],
 });
@@ -144,7 +153,8 @@ const issues = await tracker.list({
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `status` | IssueStatus \| `"open"` | Filter by status. `"open"` = all except closed. |
+| `status` | IssueStatus | Filter by exact configured status name. |
+| `statusCategory` | `"pending"` \| `"ready"` \| `"closed"` | Filter by configured status category. |
 | `assignee` | string | Filter by assignee |
 | `tags` | string[] | AND filter -- issue must have ALL tags |
 | `parentId` | string \| null | Filter by parent. `null` = top-level only. |
@@ -155,6 +165,7 @@ const issues = await tracker.list({
 interface IndexEntry {
   id: IssueId;
   title: string;
+  path: string; // relative to the tracker directory
   status: IssueStatus;
   assignee: string | null;
   parentId: IssueId | null;
@@ -163,7 +174,7 @@ interface IndexEntry {
 }
 ```
 
-Results are sorted by priority ascending, impact score descending, then `createdAt` ascending.
+Results are sorted by priority ascending, impact score descending, then issue ID ascending.
 
 #### `view(id)`
 
@@ -222,25 +233,28 @@ interface Event {
 }
 ```
 
-#### `next(assignee)`
+#### Events
 
-Get the recommended next issue for a given user. Returns the highest-priority, unblocked issue assigned to that user.
+`eventsList(id, params?)` returns `EventsListResult` (`Event[] | AgentrackError`); optional `type` filters by exact event type. `eventsAdd(id, params)` appends a custom event, returning `EventsAddResult` (`{ result: "OK" } | AgentrackError`). Input is `{ type: string, content: Record<string, unknown>, author?: string }`; reserved event types cannot be used for custom events. `history(id)` remains as a deprecated alias returning the same shape as `eventsList(id)`.
 
-```javascript
-const nextIssue = await tracker.next("alice");
-```
+#### Roadmaps and milestones
 
-**Parameters:** `assignee: string`
+Roadmap and milestone methods return their record(s), `void`, or `AgentrackError` as shown by their corresponding exported result type shapes:
+`roadmapsCreate({ title, token? })`, `roadmapsView(id, token?)`, `roadmapsList(token?)`, `roadmapsUpdate(id, { title, token? })`, `roadmapsDelete(id, token?)`; and `milestonesCreate(input)`, `milestonesView(id, token?)`, `milestonesList({ roadmapId?, token? })`, `milestonesUpdate(id, changes)`, `milestonesDelete(id, token?)`, `milestonesRemainingWork(id, token?)`.
 
-**Return type:** `NextResult`
+A milestone input has `title`, `roadmapId`, optional `description`, `targetCompletionDate` (`YYYY-MM-DD` or `null`), `triggerIssueId`, `assignee`, and `token`. Its computed status is `idea | goal | completed`; a closed-category trigger yields completed. `RemainingWorkResult` includes the milestone and dependency graph. These methods return promises and operational failures as `AgentrackError` values.
 
-```typescript
-type NextResult = ComputedIssue | { result: "NO_ISSUES_AVAILABLE"; message: string };
-```
+#### Session references
+
+`sessionReferencesAdd(issueId, input)` returns `SessionReference | AgentrackError`; `sessionReferencesList(issueId)` returns `SessionReference[] | AgentrackError`; `sessionReferencesRemove(issueId, referenceId, author?)` returns `void | AgentrackError`. Input fields are `provider`, `externalSessionId`, and optional absolute `uri`, `description`, and `author`. Treat session identifiers and URIs as potentially sensitive data.
+
+#### Removed `next()`
+
+`Tracker.next()` and the `NextResult` type are not part of the current API or package exports. Callers must select issues using supported list filters and implement any recommendation policy themselves. See [Migration and compatibility](../migration-guide.md#next-has-been-removed).
 
 #### `issueDelete(id, params?)`
 
-Delete an issue and all its descendants. This is a hard delete — event files are removed from disk and the index is cleaned up.
+Hard-delete one issue. Deletion is rejected while children or blockage edges reference it; remove those references and reparent or separately delete children first.
 
 ```javascript
 const { deletedIds } = await tracker.issueDelete("m1x2k9ab");
@@ -263,11 +277,9 @@ type IssueDeleteResult =
 
 **Notes:**
 - Hard delete — the event file is removed from disk, not just marked deleted.
-- Cascades to all descendants depth-first, leaves-first. All children and their children are deleted before the target issue.
-- `deletedIds` contains descendant IDs first, then the target ID last.
-- Cleans up blockages, mentions, and parent-child references for all deleted issues.
-- Throws `NOT_FOUND` if the issue ID doesn't exist in the index.
-- Throws `NOT_INITIALIZED` if the tracker has not been initialized.
+- Deletion is rejected while the issue has children, active or resolved blockage edges, or milestone trigger references. Remove these references explicitly first; children must be reparented or deleted individually.
+- On success, `deletedIds` contains only the deleted issue ID. Its event file and mentions are removed, and indexes are updated.
+- Returns an `AgentrackError` for missing issues, an uninitialized tracker, or other reported operation failures; check the result before using success fields.
 - Requires write authentication.
 
 ### Comments
@@ -389,7 +401,7 @@ type BlockagesAddResult = { result: "OK" } | AgentrackError;
 
 #### `blockagesResolve(blockedId, params)`
 
-Mark one or more blockages as resolved. Entries remain in the index for historical visibility.
+Explicitly mark one or more blockages as resolved. Status updates do not resolve blockages automatically; resolved entries remain in the index.
 
 ```javascript
 await tracker.blockagesResolve("feature-x", {
@@ -412,7 +424,7 @@ type BlockagesResolveResult = { result: "OK" } | AgentrackError;
 
 #### `blockagesDelete(blockedId, params)`
 
-Remove blockages entirely from the dependency index. A `blockage-deleted` event is still appended for auditability.
+Remove blockages entirely from the dependency index. A `blockage-deleted` event is appended to the blocked issue's event file.
 
 ```javascript
 await tracker.blockagesDelete("feature-x", {
@@ -662,108 +674,53 @@ type MentionsRebuildResult = { result: "OK"; mentionCount: number } | AgentrackE
 - No authentication required (system operation).
 - Clears the existing index and rebuilds from scratch.
 
-## Worktree functions
+## Worktree and branch functions
 
-These standalone functions manage the git worktree where agentrack stores issue data. They are exported separately from the `Tracker` class.
+These standalone exports manage Git-backed tracker storage. They are independent of `Tracker.init()`, which initializes plain local storage. All worktree helpers below are synchronous. Operational/validation failures are returned as `AgentrackError` values, not thrown by the public helper boundary; still handle unexpected caller/runtime exceptions in application code.
 
-### `pushWorktree(cwd, message?)`
+### `pushWorktree(cwd, message?, options?)` and `pullWorktree(cwd, options?)`
 
-Stage all changes in `.agentrack/`, auto-commit, and push to the remote `_agentrack` branch.
+Push stages and commits local changes, then attempts publication when a remote is configured. A successful local commit is not itself proof of publication. Pull performs the existing Git pull. `cwd` may be the project root or tracker data directory; options override pointer-file discovery.
 
 ```javascript
-import { pushWorktree } from "agentrack";
+import { AgentrackError, pushWorktree } from "agentrack";
 
-const result = await pushWorktree(process.cwd());
-console.log(result);
-// { synced: true, commitCount: 1 }
-```
-
-**Parameters:**
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `cwd` | string | required | Project directory |
-| `message` | string | `"sync: <ISO-8601>"` | Commit message override |
-
-**Return type:** `WorktreeSyncResult`
-
-```typescript
-interface WorktreeSyncResult {
-  synced: boolean;
-  commitCount?: number;
-  message?: string;
+const result = pushWorktree(process.cwd());
+if (result instanceof AgentrackError) {
+  console.error(result.result, result.message);
+} else {
+  console.log({ localCommit: result.localCommit, published: result.published });
 }
 ```
 
-### `pullWorktree(cwd)`
+`pushWorktree` returns `WorktreeSyncResult` (`WorktreeSyncSuccess | AgentrackError`); success includes `synced`, optional `commitCount`, `localCommit`, `published`, `message`, and/or `observationError`. `pullWorktree` returns `WorktreePullResult`; success includes `updated`, optional `localCommit`, `warning`, and/or `observationError`. These are result values, not promises.
 
-Pull the latest changes from the remote `_agentrack` branch.
+Parameters: `cwd: string`, optional `message: string`, and optional `options: WorktreeOptions` for push; pull accepts `cwd` and optional options.
 
-```javascript
-import { pullWorktree } from "agentrack";
+### Initialization and inspection helpers
 
-const result = await pullWorktree(process.cwd());
-console.log(result);
-// { updated: true }
-```
+`initWorktree(cwd, options?)`, `initFreshWorktree(cwd, options?)`, and `initJoinWorktree(cwd, options?)` return `WorktreeInitResult` (`WorktreeInitSuccess | AgentrackError`). Success is either `{ scenario: "fresh", path, published, remote }` or `{ scenario: "join" | "already_initialized", path }`. `initWorktree` selects the scenario; fresh initialization may have created a local branch without confirming publication (`published: false`). These are sync functions and are not called by `Tracker.init()`.
 
-**Parameters:** `cwd: string`
+`detectInitScenario(cwd, options?)` returns `"fresh" | "join" | AgentrackError`. `isWorktreeInitialized(cwd, options?)` returns `boolean | AgentrackError`. `commitGitignoreChange(cwd, dir?)` and `commitWorktreeData(cwd, message, options?)` return `void | AgentrackError`. Check returned errors for each helper.
 
-**Return type:** `WorktreePullResult`
+`normalizeBranchName(input)` returns `WorktreeOptions | AgentrackError`; `defaultWorktreeOptions()` returns default options; `dirFromBranch(branch)` derives a directory name. `readBranchPointer(dir)` returns `string | null | AgentrackError`, `writeBranchPointer(dir, branch)` returns `void | AgentrackError`, and `resolveWorktreeOptions(cwd)` returns `WorktreeOptions | AgentrackError`.
 
-```typescript
-interface WorktreePullResult {
-  updated: boolean;
-}
-```
+`SyncStatusStore(worktreePath, branch)` is also exported. Its `read()`, `recordPull(input)`, and `recordPush(input)` methods return `Promise<SyncStatus | AgentrackError>`. Status is local evidence only: reads do not inspect Git or contact a remote, and freshness is always reported as unknown. Constructor argument validation can throw.
 
-### `initWorktree(cwd)`
+### Migration helpers
 
-Initialize the git worktree for agentrack. Called internally by `Tracker.init()`.
-
-```javascript
-import { initWorktree } from "agentrack";
-
-const result = await initWorktree(process.cwd());
-```
-
-**Return type:** `WorktreeInitResult`
+`dryRunMigration(cwd, options?)` and `applyMigration(cwd, options?)` are exported and return `MigrationDryRunResult` and `MigrationApplyResult` respectively (success result or `AgentrackError`, optionally with validation diagnostics). Dry run validates and reports source version, issue levels, and diagnostics without applying the migration. Apply performs the explicit migration and may create a backup; `MigrationOptions` has optional `timeoutMs` and `retryMs`. Review/retain backups as sensitive local tracker data. These helpers do not run automatically during initialization.
 
 ```typescript
-interface WorktreeInitResult {
-  scenario: "fresh" | "join" | "already_initialized";
-  path: string;
-}
-```
-
-### `initFreshWorktree(cwd)`
-
-Initialize a new orphan branch worktree. Throws if one already exists.
-
-### `initJoinWorktree(cwd)`
-
-Join an existing `_agentrack` branch from the remote. Throws if no remote branch exists.
-
-### `detectInitScenario(cwd)`
-
-Detect whether the tracker should be initialized fresh or should join an existing remote setup.
-
-### `isWorktreeInitialized(cwd)`
-
-Check whether the agentrack worktree is already set up. Returns `true` or `false`.
-
-### Constants
-
-```javascript
-import { WORKTREE_BRANCH, WORKTREE_DIR } from "agentrack";
-
-WORKTREE_BRANCH; // "_agentrack"
-WORKTREE_DIR;    // ".agentrack"
+interface WorktreeOptions { branch: string; dir: string }
+const DEFAULT_BRANCH = "_agentrack";
+const DEFAULT_DIR = ".agentrack";
+// WORKTREE_BRANCH and WORKTREE_DIR are backwards-compatible aliases.
 ```
 
 ## Exported types
 
-Agentrack exports TypeScript types for all parameters, results, and internal data structures. Import them as types:
+Agentrack exports these documented consumer-facing TypeScript types. This list is representative, not an exhaustive listing of every lower-level data/event type; consult the package declarations for the full export surface. Import types as follows:
 
 ```typescript
 import type {
@@ -775,6 +732,12 @@ import type {
   AgentrackError,
 
   // API params and results
+  ConfigurationUpdateResult,
+  ConfigurationViewResult,
+  EventsAddParams,
+  EventsAddResult,
+  EventsListParams,
+  EventsListResult,
   CreateParams,
   CreateResult,
   UpdateParams,
@@ -783,7 +746,6 @@ import type {
   ListResult,
   ViewResult,
   HistoryResult,
-  NextResult,
   InitResult,
   IssueDeleteParams,
   IssueDeleteResult,
@@ -826,7 +788,25 @@ import type {
   MentionEntry,
   MentionViewResult,
 
-  // Worktree
+  // Roadmaps, milestones, session references and sync evidence
+  RoadmapRecord,
+  MilestoneRecord,
+  MilestoneCreateInput,
+  MilestoneUpdateInput,
+  RemainingWorkResult,
+  SessionReference,
+  SessionReferenceInput,
+  SyncStatus,
+  SyncOperationEvidence,
+  SyncRecordInput,
+  SyncOutcome,
+  RemoteObservation,
+  MigrationOptions,
+  MigrationDryRunResult,
+  MigrationApplyResult,
+
+  // Worktree / branch
+  WorktreeOptions,
   WorktreeInitResult,
   WorktreeSyncResult,
   WorktreePullResult,
@@ -843,22 +823,28 @@ import type {
   BlockageDeletedEvent,
   BlockageEntry,
 
-  // Index
+  // Index, configuration and persisted data
   IndexEntry,
   IndexFile,
   ConfigFile,
+  LevelStatusConfig,
+  StatusCategory,
   DependenciesFile,
   UsersFile,
+
+  // Additional public event types
+  CustomEvent,
+  LevelAssignedEvent,
 } from "agentrack";
 ```
 
 ## Error handling
 
-All methods that can fail return an `AgentrackError` instead of throwing. Check the `result` field to detect errors:
+Many current tracker methods return either a success value or an `AgentrackError` value (`T | AgentrackError`) rather than throwing for operation failures. Check the documented result type before using success fields. This is not a guarantee that every surface or caller error can never throw. Example:
 
 ```javascript
 const issue = await tracker.view("nonexistent");
-if ("result" in issue && issue.result !== "OK") {
+if (issue instanceof AgentrackError) {
   // It's an error
   console.error(issue.result);   // Error code, e.g. "NOT_FOUND"
   console.error(issue.message);  // Human-readable message
@@ -878,11 +864,16 @@ Common error codes:
 | `INVALID_TOKEN` | Token doesn't match any user |
 | `MENTION_NOT_FOUND` | Mention ID doesn't exist |
 | `MENTION_ACCESS_DENIED` | Authenticated user is not the mentioned user |
+| `COMMIT_OUTCOME_UNKNOWN` | Commit decision is durable or may have been published, but recovery did not finish. Do not retry; preserve the journal and recover under the local tracker lock. |
+| `TRANSACTION_RECOVERY_REQUIRED` | A transaction journal needs inspection/recovery before retrying. Preserve it and follow the recovery guidance. |
+
+For this error, the returned `AgentrackError` also exposes `transactionId`; its message does not include the local journal path. The operation may complete locally during later roll-forward recovery, so a failed call does not prove its mutation is absent. See [Unknown commit outcome and local recovery](../migration-guide.md#unknown-commit-outcome-and-local-recovery).
 
 ## See also
 
 - [Overview](./overview.md) -- What agentrack is and how to use it
 - [Getting started](./getting-started.md) -- Your first session with the JavaScript API
+- [Migration and compatibility guide](../migration-guide.md) -- API error values and current compatibility limits
 - [CLI reference](./cli-reference.md) -- The `agt` command-line tool
 - [The issue object](./issue-object.md) -- Issue properties and event sourcing
 - [Authentication](./authentication.md) -- Token-based auth modes

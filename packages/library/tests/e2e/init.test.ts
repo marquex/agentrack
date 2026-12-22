@@ -41,7 +41,7 @@ describe("E2E: init", () => {
   );
 
   test(
-    "init when already initialized returns ALREADY_INITIALIZED",
+    "init fails without changing an existing initialized destination",
     async () => {
       const dir = createEphemeralDir();
       initGitRepo(dir);
@@ -49,13 +49,25 @@ describe("E2E: init", () => {
         const first = await runAgt(["init", "--branch", E2E_GIT_BRANCH], dir);
         expect(first.exitCode).toBe(0);
 
+        const trackerDir = getTrackerDir(dir, E2E_GIT_BRANCH);
+        const configPath = join(trackerDir, "config.json");
+        const mentionsPath = join(trackerDir, "mentions.json");
+        const configBefore = readFileSync(configPath, "utf-8");
+        const mentionsBefore = readFileSync(mentionsPath, "utf-8");
+        const sentinelPath = join(trackerDir, "preserve-me.json");
+        const sentinel = '{"data":"keep"}\n';
+        await Bun.write(sentinelPath, sentinel);
+
         const result = await runAgt(["init", "--branch", E2E_GIT_BRANCH], dir);
 
-        expect(result.exitCode).toBe(0);
-
-        const parsed = parseJson(result.stdout);
-        expect(parsed.result).toBe("ALREADY_INITIALIZED");
-        expect(parsed.path).toContain(`.${E2E_GIT_BRANCH}`);
+        expect(result.exitCode).toBe(15);
+        expect(result.stdout).toBe("");
+        const parsed = parseJson(result.stderr);
+        expect(parsed.result).toBe("INVALID_STATE");
+        expect(parsed.message).toContain("already exists and is initialized");
+        expect(readFileSync(configPath, "utf-8")).toBe(configBefore);
+        expect(readFileSync(mentionsPath, "utf-8")).toBe(mentionsBefore);
+        expect(readFileSync(sentinelPath, "utf-8")).toBe(sentinel);
       } finally {
         rmEphemeralDir(dir);
       }

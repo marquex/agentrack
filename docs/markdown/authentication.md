@@ -2,7 +2,7 @@
 
 Agentrack supports a lightweight token-based authentication system for attributing actions to specific users. This is useful when multiple agents or humans share the same tracker and you need to know who did what.
 
-Authentication is **not** about security -- tokens are simple random strings, not cryptographic secrets. The goal is attribution: recording which user created an issue, added a comment, or resolved a blockage.
+Authentication is **not** a security boundary. Tokens provide cooperative API access control and attribution; people with filesystem/repository access can inspect or alter tracker data, including users and event history. Author fields are labels, not independently verified proof of identity. Event files and Git history can be changed or deleted.
 
 ## Auth modes
 
@@ -36,7 +36,7 @@ Read commands (`list`, `view`, `history`, `comments list`, `blockages list`) wor
 }
 ```
 
-This is the default mode, balancing convenience for querying with accountability for changes.
+This mode must be selected explicitly; a fresh tracker defaults to `open`. Choose `read-only` when reads should be open but writes should require tokens.
 
 ### `strict` -- Tokens for everything
 
@@ -207,10 +207,10 @@ export AGT_USER_TOKEN=tk_cccc3333
 agt comments add m1x2k9ab --content "Looks good, approved."
 ```
 
-When you view the issue history, each event shows which agent performed the action:
+When you view the issue history, each event records its resolved author label. This is attribution, not proof: users/tokens and event files are editable tracker data, and history is not immutable or tamper-proof.
 
 ```bash
-agt history m1x2k9ab
+agt events list m1x2k9ab
 ```
 
 ## Error codes

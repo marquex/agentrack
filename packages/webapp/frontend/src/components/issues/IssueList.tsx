@@ -4,6 +4,7 @@ import { IssueRowSkeleton } from "@/components/ui/skeleton";
 import { Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { IssueFilters } from "@/types";
+import { isNonClosedStatus, statusCategory, useConfig } from "@/hooks/use-config";
 
 interface IssueListProps {
   filters: IssueFilters;
@@ -13,10 +14,16 @@ interface IssueListProps {
 export function IssueList({ filters, onCreateIssue }: IssueListProps) {
   // The dashboard shows only root issues (no parent). Force parentId: null
   // while preserving any user-applied filters (status, assignee, tags, search).
-  const { data: issues, isLoading, error } = useIssues({
+  const configQuery = useConfig();
+  const { data: config } = configQuery;
+  const categoryFilter = filters.statusCategory;
+  const openFilter = filters.status === "open";
+  const { data: loadedIssues, isLoading, error } = useIssues({
     ...filters,
+    status: categoryFilter || openFilter ? undefined : filters.status,
     parentId: null,
   });
+  const issues = loadedIssues?.filter((issue) => !categoryFilter || statusCategory(config, 0, issue.status) === categoryFilter).filter((issue) => !openFilter || isNonClosedStatus(config, 0, issue.status));
 
   // status defaults to "open" (always present in URL-driven filters), so the
   // empty-state copy must only treat non-default filters as "filtered".
@@ -25,7 +32,7 @@ export function IssueList({ filters, onCreateIssue }: IssueListProps) {
     !!filters.assignee ||
     (!!filters.status && filters.status !== "open");
 
-  if (isLoading) {
+  if (isLoading || configQuery.isLoading) {
     return (
       <div className="space-y-2">
         {Array.from({ length: 5 }).map((_, i) => (
@@ -33,6 +40,10 @@ export function IssueList({ filters, onCreateIssue }: IssueListProps) {
         ))}
       </div>
     );
+  }
+
+  if (configQuery.isError) {
+    return <div role="alert" className="rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700">Unable to load issue configuration: {configQuery.error.message}. Status filtering is unavailable.</div>;
   }
 
   if (error) {

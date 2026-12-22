@@ -445,6 +445,7 @@ test.describe("Backend: GET /api/issues/:id/history", () => {
     // First event should be a creation event
     const firstEvent = events[0];
     expect(firstEvent).toHaveProperty("timestamp");
+    expect(firstEvent).toHaveProperty("author");
     expect(firstEvent).toHaveProperty("type");
     expect(firstEvent.type).toBe("creation");
   });
@@ -465,36 +466,18 @@ test.describe("Backend: GET /api/issues/:id/history", () => {
 
     const updateEvents = events.filter((e: any) => e.type === "update");
     expect(updateEvents.length).toBeGreaterThanOrEqual(1);
+    expect(updateEvents.some((event: any) =>
+      event.author && event.content?.status === "todo"
+    )).toBe(true);
   });
 });
 
-test.describe("Backend: GET /api/issues/next/:assignee", () => {
-  test("returns 200 for next issue endpoint", async ({ request }) => {
+test.describe("Backend: removed next-issue scheduler", () => {
+  test("does not expose the obsolete next-issue endpoint", async ({ request }) => {
     const response = await request.get(
       `${BASE}/api/issues/next/tester-nonexistent-${uniqueId()}`
     );
-    expect(response.status()).toBe(200);
-    const body = await response.json();
-    // Should return either an issue or a NO_ISSUES_AVAILABLE response
-    expect(body).toHaveProperty("result");
-  });
-
-  test("returns issue shape when available", async ({ request }) => {
-    const assignee = `next-tester-${uniqueId()}`;
-    await request.post(`${BASE}/api/issues`, {
-      data: { tags: ["e2e-seed"],
-        title: `Next Issue Test ${uniqueId()}`,
-        assignee,
-        status: "todo",
-      },
-    });
-
-    const response = await request.get(`${BASE}/api/issues/next/${assignee}`);
-    expect(response.status()).toBe(200);
-    const body = await response.json();
-    // Should have issue properties
-    expect(body).toHaveProperty("id");
-    expect(body).toHaveProperty("title");
+    expect(response.status()).toBe(404);
   });
 });
 
@@ -517,12 +500,12 @@ test.describe("Backend: PATCH parentId", () => {
     const response = await request.patch(`${BASE}/api/issues/${childId}`, {
       data: { parentId },
     });
-    expect(response.status()).toBe(200);
+    // A root-to-child move changes depth and is rejected explicitly.
+    expect(response.status()).toBe(409);
 
-    // Verify via GET
     const viewRes = await request.get(`${BASE}/api/issues/${childId}`);
     const issue = await viewRes.json();
-    expect(issue.parentId).toBe(parentId);
+    expect(issue.parentId).toBeNull();
   });
 
   test("clears parentId by setting to null", async ({ request }) => {
@@ -539,11 +522,12 @@ test.describe("Backend: PATCH parentId", () => {
     const response = await request.patch(`${BASE}/api/issues/${childId}`, {
       data: { parentId: null },
     });
-    expect(response.status()).toBe(200);
+    // Clearing the parent would move the issue to a different depth.
+    expect(response.status()).toBe(409);
 
     const viewRes = await request.get(`${BASE}/api/issues/${childId}`);
     const issue = await viewRes.json();
-    expect(issue.parentId).toBeNull();
+    expect(issue.parentId).toBe(parentId);
   });
 
   test("can list children via parentId filter", async ({ request }) => {
@@ -1164,7 +1148,7 @@ test.describe("Frontend: Tag Input", () => {
 
     // Find the tag input
     const tagInput = page.locator(
-      'input[placeholder="Type a tag and press Enter..."]'
+      'input#tags-input'
     );
     await expect(tagInput).toBeVisible({ timeout: 10000 });
 
@@ -1237,7 +1221,7 @@ test.describe("Frontend: Parent Selector", () => {
     ).toBeVisible({ timeout: 5000 });
   });
 
-  test("sets a parent via search and selection", async ({ request, page }) => {
+  test("rejects root-to-child moves by offering no parent candidates", async ({ request, page }) => {
     const parentRes = await request.post(`${BASE}/api/issues`, {
       data: { tags: ["e2e-seed"], title: `Set Parent Target ${uniqueId()}` },
     });
@@ -1277,27 +1261,13 @@ test.describe("Frontend: Parent Selector", () => {
     await searchInput.fill("Set Parent Target");
     await searchResponsePromise;
 
-    // Click on the parent issue in the search results
-    const patchPromise = page.waitForResponse(
-      (resp) =>
-        resp.url().includes(`/api/issues/${childId}`) &&
-        resp.request().method() === "PATCH",
-      { timeout: 10000 }
-    );
-    await page.locator("button").filter({ hasText: parentId }).click();
-    await patchPromise;
-
-    // Should show the parent link now
-    await expect(
-      page.locator(`a[href="/issues/${parentId}"]`)
-    ).toBeVisible({ timeout: 10000 });
-
-    // Verify via API
+    // The target has a different depth, so it must not be offered as a parent.
+    await expect(page.getByText("No issues found.")).toBeVisible({ timeout: 5000 });
     const apiIssue = await page.evaluate(async (id) => {
       const res = await fetch(`/api/issues/${id}`);
       return res.json();
     }, childId);
-    expect(apiIssue.parentId).toBe(parentId);
+    expect(apiIssue.parentId).toBeNull();
   });
 
   test("changes an existing parent", async ({ request, page }) => {
@@ -1391,7 +1361,7 @@ test.describe("Frontend: Parent Selector", () => {
       page.locator(`a[href="/issues/${parentId}"]`)
     ).toBeVisible({ timeout: 10000 });
 
-    // Click "Clear" button
+    // Clearing the parent changes depth and must fail without changing state.
     const patchPromise = page.waitForResponse(
       (resp) =>
         resp.url().includes(`/api/issues/${childId}`) &&
@@ -1399,19 +1369,15 @@ test.describe("Frontend: Parent Selector", () => {
       { timeout: 10000 }
     );
     await page.getByRole("button", { name: "Clear" }).click();
-    await patchPromise;
+    const patchResponse = await patchPromise;
+    expect(patchResponse.status()).toBe(409);
+    await expect(page.getByRole("alert")).toBeVisible({ timeout: 5000 });
 
-    // Should show "none" again
-    await expect(page.getByText("none").first()).toBeVisible({
-      timeout: 10000,
-    });
-
-    // Verify via API
     const apiIssue = await page.evaluate(async (id) => {
       const res = await fetch(`/api/issues/${id}`);
       return res.json();
     }, childId);
-    expect(apiIssue.parentId).toBeNull();
+    expect(apiIssue.parentId).toBe(parentId);
   });
 
   test("clicking parent link navigates to parent detail", async ({

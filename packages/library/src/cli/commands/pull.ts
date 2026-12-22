@@ -12,10 +12,22 @@ export async function pullAction(): Promise<void> {
   try {
     const cwd = process.cwd();
     const opts = resolveWorktreeOptions(cwd);
+    if (opts instanceof AgentrackError) throw opts;
     const result = pullWorktree(cwd, opts);
+    if (result instanceof AgentrackError) {
+      writeStderr({
+        result: result.result,
+        message: result.message,
+        ...(result.observationError && { observationError: result.observationError }),
+      });
+      process.exit(result.exitCode);
+    }
     writeStdout({
       result: "OK",
       updated: result.updated,
+      ...(result.localCommit && { localCommit: result.localCommit }),
+      ...(result.warning && { warning: result.warning }),
+      ...(result.observationError && { observationError: result.observationError }),
     });
     process.exit(0);
   } catch (err) {

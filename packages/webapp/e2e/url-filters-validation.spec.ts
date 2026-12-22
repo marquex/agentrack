@@ -9,8 +9,8 @@
  * - `search`: free text. Absent → no search.
  *
  * Acceptance criteria covered:
- * 1. Default view (no URL params) shows Open issues only (todo, in-progress,
- *    done) — NOT idea or closed — and the URL stays clean (no `status=`).
+ * 1. Default Open view includes pending and ready categories (idea, todo,
+ *    in-progress, done) but excludes closed; URL stays clean.
  * 2. Deep-linking to `/?status=idea` shows only idea issues; `/?status=closed`
  *    shows only closed issues; the dropdown reflects the deep-linked value.
  * 3. Changing the status Select writes the value to the URL.
@@ -89,7 +89,7 @@ async function gotoDashboardAndWait(
 // ═══════════════════════════════════════════════════════════════════════
 
 test.describe("URL filters: default view", () => {
-  test("no URL params → Open view excludes idea and closed, URL stays clean", async ({
+  test("no URL params → Open includes pending and ready, excludes closed", async ({
     request,
     page,
   }) => {
@@ -101,13 +101,11 @@ test.describe("URL filters: default view", () => {
     await expect(page).toHaveURL(/^[^?]*\/?(\?[^]*)?$/);
     expect(page.url()).not.toContain("status=");
 
-    // Open statuses are visible.
-    await expect(page.getByText(seed.todo.title)).toBeVisible({ timeout: 10000 });
+    // Open means pending + ready, rather than a hard-coded list of statuses.
+    await expect(page.getByText(seed.idea.title)).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText(seed.todo.title)).toBeVisible();
     await expect(page.getByText(seed.inprogress.title)).toBeVisible();
     await expect(page.getByText(seed.done.title)).toBeVisible();
-
-    // Idea and closed are excluded by the Open filter.
-    await expect(page.getByText(seed.idea.title)).toHaveCount(0);
     await expect(page.getByText(seed.closed.title)).toHaveCount(0);
   });
 });
@@ -130,6 +128,20 @@ test.describe("URL filters: deep-link applies params", () => {
     await expect(page.getByText(seed.todo.title)).toHaveCount(0);
     await expect(page.getByText(seed.inprogress.title)).toHaveCount(0);
     await expect(page.getByText(seed.done.title)).toHaveCount(0);
+    await expect(page.getByText(seed.closed.title)).toHaveCount(0);
+  });
+
+  test("bookmark ?statusCategory=ready shows all ready statuses only", async ({
+    request,
+    page,
+  }) => {
+    const seed = await seedIssues(request);
+    await gotoDashboardAndWait(page, "/?statusCategory=ready");
+
+    await expect(page.getByText(seed.todo.title)).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText(seed.inprogress.title)).toBeVisible();
+    await expect(page.getByText(seed.done.title)).toBeVisible();
+    await expect(page.getByText(seed.idea.title)).toHaveCount(0);
     await expect(page.getByText(seed.closed.title)).toHaveCount(0);
   });
 
@@ -172,12 +184,9 @@ test.describe("URL filters: deep-link applies params", () => {
 
     await gotoDashboardAndWait(page, "/?status=closed");
 
-    // The trigger surfaces the human-readable label for the selected value,
-    // not the raw value (issue mqgxk7rj2a). For status=closed the trigger
-    // must render "Closed" (capitalized), never the raw "closed".
+    // Status values are shown as configured; category labels live separately.
     const trigger = page.locator("#status-filter");
-    await expect(trigger).toContainText("Closed", { timeout: 10000 });
-    await expect(trigger).not.toContainText("closed");
+    await expect(trigger).toContainText("closed", { timeout: 10000 });
   });
 
   test("deep-linked in-progress status shows 'In Progress' label, not raw value", async ({
@@ -203,10 +212,9 @@ test.describe("URL filters: deep-link applies params", () => {
 
     await gotoDashboardAndWait(page, "/?status=todo");
 
-    // The raw value 'todo' must surface as the 'Todo' label (capitalized T).
+    // Status values are shown as configured; category labels live separately.
     const trigger = page.locator("#status-filter");
-    await expect(trigger).toContainText("Todo", { timeout: 10000 });
-    await expect(trigger).not.toContainText("todo");
+    await expect(trigger).toContainText("todo", { timeout: 10000 });
   });
 
   test("bookmark with combined params applies all filters", async ({
@@ -352,9 +360,9 @@ test.describe("URL filters: clear returns to default Open state", () => {
     // URL returns to the clean default Open state.
     await expect(page).toHaveURL(/^[^?]*\/?$/, { timeout: 10000 });
 
-    // And the visible list reflects the Open default (todo/in-progress/done
-    // visible; idea excluded again).
+    // Open includes pending and ready statuses (including idea), but not closed.
     await expect(page.getByText(seed.todo.title)).toBeVisible({ timeout: 10000 });
-    await expect(page.getByText(seed.idea.title)).toHaveCount(0);
+    await expect(page.getByText(seed.idea.title)).toBeVisible();
+    await expect(page.getByText(seed.closed.title)).toHaveCount(0);
   });
 });

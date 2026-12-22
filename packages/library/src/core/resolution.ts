@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { readBranchPointer, dirFromBranch } from "./branch-config";
+import { readBranchPointerUnsafe, dirFromBranch } from "./branch-config";
+import { withPublicErrors } from "./public-errors";
+import type { AgentrackError } from "./errors";
 
 const AGENTACK_DIR = ".agentrack";
 
@@ -15,12 +17,17 @@ const AGENTACK_DIR = ".agentrack";
  * Returns the absolute path to the data directory if found, or `null` if not found.
  * Stops at filesystem root.
  */
-export function resolveTrackerDir(cwd: string): string | null {
+export function resolveTrackerDir(cwd: string): string | null | AgentrackError {
+  return withPublicErrors(() => resolveTrackerDirUnsafe(cwd));
+}
+
+/** Internal throwing implementation for library consumers that own an outer API boundary. */
+export function resolveTrackerDirUnsafe(cwd: string): string | null {
   let current = resolve(cwd);
 
   while (true) {
     // Try pointer file first (for configurable branch)
-    const branch = readBranchPointer(current);
+    const branch = readBranchPointerUnsafe(current);
     if (branch) {
       const dir = dirFromBranch(branch);
       const candidate = join(current, dir);

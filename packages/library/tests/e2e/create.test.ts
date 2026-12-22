@@ -72,10 +72,7 @@ describe("E2E: create", () => {
     const parentResult = await runAgt(["create", "Parent"], dir);
     const parentId = extractId(parentResult);
 
-    const result = await runAgt(
-      ["create", "Child Issue", "--parentId", parentId],
-      dir,
-    );
+    const result = await runAgt(["create", "Child Issue", "--parentId", parentId], dir);
 
     assertSuccess(result);
 
@@ -85,18 +82,15 @@ describe("E2E: create", () => {
     expect(viewParsed.parentId).toBe(parentId);
   });
 
-  test("create with --parentId to closed parent returns HIERARCHY_CONSTRAINT", async () => {
-    const parentResult = await runAgt(
-      ["create", "Parent", "--status", "closed"],
-      dir,
-    );
+  test("create with --parentId to closed parent succeeds", async () => {
+    const parentResult = await runAgt(["create", "Parent", "--status", "closed"], dir);
     const parentId = extractId(parentResult);
 
     const result = await runAgt(["create", "Child", "--parentId", parentId], dir);
 
-    expect(result.exitCode).toBe(12);
-
-    const parsed = parseJson(result.stderr);
-    expect(parsed.result).toBe("HIERARCHY_CONSTRAINT");
+    assertSuccess(result);
+    const childId = extractId(result);
+    const childView = parseJson((await runAgt(["view", childId], dir)).stdout);
+    expect(childView.parentId).toBe(parentId);
   });
 });

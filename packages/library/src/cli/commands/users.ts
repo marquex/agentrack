@@ -9,6 +9,10 @@ export async function usersRegisterAction(name: string): Promise<void> {
   try {
     const tracker = new Tracker();
     const result = await tracker.usersRegister(name);
+    if (result instanceof AgentrackError) {
+      writeStderr({ result: result.result, message: result.message });
+      process.exit(result.exitCode);
+    }
     writeStdout(result);
     process.exit(0);
   } catch (err) {
@@ -51,10 +55,6 @@ export async function usersRevokeAction(name: string): Promise<void> {
       writeStderr({ result: result.result, message: result.message });
       process.exit(result.exitCode);
     }
-    if ("result" in result && result.result !== "OK") {
-      writeStderr(result);
-      process.exit(1);
-    }
     writeStdout(result);
     process.exit(0);
   } catch (err) {
@@ -77,12 +77,6 @@ export async function usersRegenerateAction(name: string): Promise<void> {
     if (result instanceof AgentrackError) {
       writeStderr({ result: result.result, message: result.message });
       process.exit(result.exitCode);
-    }
-    if ("result" in result && result.result !== "OK") {
-      writeStderr(result);
-      if (result.result === "USER_NOT_FOUND") process.exit(9);
-      if (result.result === "INVALID_TOKEN") process.exit(3);
-      process.exit(1);
     }
     writeStdout(result);
     process.exit(0);

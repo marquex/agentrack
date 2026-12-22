@@ -1,13 +1,11 @@
 import { Badge } from "@/components/ui/badge";
 import { Circle, Clock, CheckCircle2, XCircle, Lightbulb } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import type { IssueStatus } from "@/types";
-
 interface StatusBadgeProps {
-  status: IssueStatus;
+  status: string;
 }
 
-const statusConfig: Record<IssueStatus, {
+const statusConfig: Record<string, {
   label: string;
   icon: React.ReactNode;
   bgColor: string;
@@ -52,7 +50,13 @@ const statusConfig: Record<IssueStatus, {
 };
 
 export function StatusBadge({ status }: StatusBadgeProps) {
-  const config = statusConfig[status];
+  const config = statusConfig[status] ?? {
+    label: status,
+    icon: <Circle className="w-3 h-3" />,
+    bgColor: "var(--agentrack-color-status-todo)",
+    textColor: "oklch(0.145 0 0)",
+    ariaLabel: status,
+  };
   return (
     <TooltipProvider>
       <Tooltip>

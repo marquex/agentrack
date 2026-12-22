@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { AgentrackError } from "../../../src/core/errors";
 import { Tracker } from "../../../src/core/tracker";
 
 describe("Tracker", () => {
@@ -67,15 +68,14 @@ describe("Tracker", () => {
       });
     });
 
-    test("is idempotent — second call returns ALREADY_INITIALIZED", async () => {
+    test("fails when the destination already exists", async () => {
       const tracker = new Tracker(testDir);
+      await tracker.init();
 
-      const first = await tracker.init();
-      expect(first.result).toBe("OK");
-
-      const second = await tracker.init();
-      expect(second.result).toBe("ALREADY_INITIALIZED");
-      expect(second.path).toBe(resolve(join(testDir, ".agentrack")));
+      const error = await tracker.init();
+      expect(error).toBeInstanceOf(AgentrackError);
+      if (!(error instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(error).toMatchObject({ result: "INVALID_STATE", exitCode: 15 });
     });
 
     test("does not overwrite existing files", async () => {
@@ -87,8 +87,11 @@ describe("Tracker", () => {
       const configPath = join(testDir, ".agentrack", "config.json");
       const originalContent = readFileSync(configPath, "utf-8");
 
-      // Call init again
-      await tracker.init();
+      // Existing destinations are failures, not successful no-ops.
+      const result = await tracker.init();
+      expect(result).toBeInstanceOf(AgentrackError);
+      if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+      expect(result.result).toBe("INVALID_STATE");
 
       // Verify config was NOT overwritten
       const contentAfter = readFileSync(configPath, "utf-8");

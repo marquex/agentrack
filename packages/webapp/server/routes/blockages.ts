@@ -1,90 +1,25 @@
 import { Hono } from "hono";
 import { tracker } from "../utils/tracker.js";
+import { resultResponse } from "../utils/responses.js";
 
 const blockages = new Hono();
-
-// GET /api/issues/:id/blockages — list blockages
-blockages.get("/:id/blockages", async (c) => {
-  const id = c.req.param("id");
-  const result = await tracker.blockagesList(id);
-
-  if ("result" in result && "message" in result && result.result !== "OK" && !("blockedBy" in result)) {
-    throw Object.assign(new Error((result as { message: string }).message), result);
-  }
-
-  return c.json(result);
-});
-
-// POST /api/issues/:id/blockages — add blockages
+blockages.get("/:id/blockages", async (c) => resultResponse(c, await tracker.blockagesList(c.req.param("id"))));
+function validIds(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.every((id) => typeof id === "string" && id.length > 0);
+}
 blockages.post("/:id/blockages", async (c) => {
-  const id = c.req.param("id");
   const body = await c.req.json();
-
-  if (!body.blockerIds || !Array.isArray(body.blockerIds) || body.blockerIds.length === 0) {
-    return c.json(
-      { error: true, code: "VALIDATION_ERROR", message: "blockerIds must be a non-empty array" },
-      400
-    );
-  }
-
-  const result = await tracker.blockagesAdd(id, {
-    blockerIds: body.blockerIds,
-    author: body.author,
-  });
-
-  if ("result" in result && "message" in result && result.result !== "OK") {
-    throw Object.assign(new Error((result as { message: string }).message), result);
-  }
-
-  return c.json({ result: "OK" });
+  if (!validIds(body.blockerIds)) return c.json({ error: true, code: "VALIDATION_ERROR", message: "blockerIds must be a non-empty array of ids" }, 400);
+  return resultResponse(c, await tracker.blockagesAdd(c.req.param("id"), { blockerIds: body.blockerIds, author: body.author }));
 });
-
-// PATCH /api/issues/:id/blockages/resolve — resolve blockages
 blockages.patch("/:id/blockages/resolve", async (c) => {
-  const id = c.req.param("id");
   const body = await c.req.json();
-
-  if (!body.blockerIds || !Array.isArray(body.blockerIds) || body.blockerIds.length === 0) {
-    return c.json(
-      { error: true, code: "VALIDATION_ERROR", message: "blockerIds must be a non-empty array" },
-      400
-    );
-  }
-
-  const result = await tracker.blockagesResolve(id, {
-    blockerIds: body.blockerIds,
-    author: body.author,
-  });
-
-  if ("result" in result && "message" in result && result.result !== "OK") {
-    throw Object.assign(new Error((result as { message: string }).message), result);
-  }
-
-  return c.json({ result: "OK" });
+  if (!validIds(body.blockerIds)) return c.json({ error: true, code: "VALIDATION_ERROR", message: "blockerIds must be a non-empty array of ids" }, 400);
+  return resultResponse(c, await tracker.blockagesResolve(c.req.param("id"), { blockerIds: body.blockerIds, author: body.author }));
 });
-
-// DELETE /api/issues/:id/blockages — delete blockages
 blockages.delete("/:id/blockages", async (c) => {
-  const id = c.req.param("id");
   const body = await c.req.json();
-
-  if (!body.blockerIds || !Array.isArray(body.blockerIds) || body.blockerIds.length === 0) {
-    return c.json(
-      { error: true, code: "VALIDATION_ERROR", message: "blockerIds must be a non-empty array" },
-      400
-    );
-  }
-
-  const result = await tracker.blockagesDelete(id, {
-    blockerIds: body.blockerIds,
-    author: body.author,
-  });
-
-  if ("result" in result && "message" in result && result.result !== "OK") {
-    throw Object.assign(new Error((result as { message: string }).message), result);
-  }
-
-  return c.json({ result: "OK" });
+  if (!validIds(body.blockerIds)) return c.json({ error: true, code: "VALIDATION_ERROR", message: "blockerIds must be a non-empty array of ids" }, 400);
+  return resultResponse(c, await tracker.blockagesDelete(c.req.param("id"), { blockerIds: body.blockerIds, author: body.author }));
 });
-
 export default blockages;

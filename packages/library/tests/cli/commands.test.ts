@@ -58,15 +58,15 @@ describe("CLI commands", () => {
       expect(result.path).toContain(".agentrack");
     });
 
-    test("agt init when already initialized prints ALREADY_INITIALIZED", async () => {
+    test("agt init fails when a plain tracker destination already exists", async () => {
       await runCLI("init");
-      const { stdout, exitCode } = await runCLI("init");
+      const { stdout, stderr, exitCode } = await runCLI("init");
 
-      expect(exitCode).toBe(0);
-
-      const result = JSON.parse(stdout.trim());
-      expect(result.result).toBe("ALREADY_INITIALIZED");
-      expect(result.path).toContain(".agentrack");
+      expect(exitCode).toBe(15);
+      expect(stdout).toBe("");
+      const result = JSON.parse(stderr.trim());
+      expect(result.result).toBe("INVALID_STATE");
+      expect(result.message).toContain("destination already exists");
     });
   });
 
@@ -143,7 +143,7 @@ describe("CLI commands", () => {
       expect(viewResult.parentId).toBe(parentId);
     });
 
-    test("create with --parentId to closed parent prints HIERARCHY_CONSTRAINT", async () => {
+    test("create with --parentId to closed parent succeeds", async () => {
       await runCLI("init");
 
       // Create closed parent
@@ -152,12 +152,14 @@ describe("CLI commands", () => {
       );
       const parentId = parentResult.id;
 
-      const { stderr, exitCode } = await runCLI("create", "Child", "--parentId", parentId);
+      const { stdout, stderr, exitCode } = await runCLI("create", "Child", "--parentId", parentId);
 
-      expect(exitCode).toBe(12);
-
-      const result = JSON.parse(stderr.trim());
-      expect(result.result).toBe("HIERARCHY_CONSTRAINT");
+      expect(exitCode).toBe(0);
+      expect(stderr).toBe("");
+      const child = JSON.parse(stdout.trim());
+      expect(child.id).toHaveLength(10);
+      const childView = JSON.parse((await runCLI("view", child.id)).stdout.trim());
+      expect(childView.parentId).toBe(parentId);
     });
   });
 
@@ -179,16 +181,20 @@ describe("CLI commands", () => {
 
     test("filters by status", async () => {
       await runCLI("init");
-      await runCLI("create", "Open Issue");
+      await runCLI("create", "Open Issue", "--status", "todo");
       await runCLI("create", "Closed Issue", "--status", "closed");
 
-      const { stdout, exitCode } = await runCLI("list", "--status", "open");
+      const { stdout, exitCode } = await runCLI("list", "--status-category", "ready");
 
       expect(exitCode).toBe(0);
 
       const result = JSON.parse(stdout.trim());
       expect(result).toHaveLength(1);
       expect(result[0].title).toBe("Open Issue");
+
+      const exact = JSON.parse((await runCLI("list", "--status", "closed")).stdout.trim());
+      expect(exact).toHaveLength(1);
+      expect(exact[0].title).toBe("Closed Issue");
     });
 
     test("prints NOT_INITIALIZED error when no .agentrack/ exists", async () => {
@@ -305,7 +311,7 @@ describe("CLI commands", () => {
       expect(result.result).toBe("NOT_FOUND");
     });
 
-    test("clears parentId with 'null' string", async () => {
+    test("rejects detaching a child when it would change its level", async () => {
       await runCLI("init");
 
       // Create parent first (hierarchy validation requires parent to exist)
@@ -317,12 +323,14 @@ describe("CLI commands", () => {
       );
       const issueId = createResult.id;
 
-      const { exitCode } = await runCLI("update", issueId, "--parentId", "null");
+      const { stderr, exitCode } = await runCLI("update", issueId, "--parentId", "null");
 
-      expect(exitCode).toBe(0);
+      expect(exitCode).toBe(12);
+      expect(JSON.parse(stderr.trim()).result).toBe("HIERARCHY_CONSTRAINT");
 
       const viewResult = JSON.parse((await runCLI("view", issueId)).stdout.trim());
-      expect(viewResult.parentId).toBeNull();
+      expect(viewResult.parentId).toBe(parentId);
+      expect(viewResult.level).toBe(1);
     });
   });
 
@@ -340,9 +348,10 @@ describe("CLI commands", () => {
 
       const result = JSON.parse(stdout.trim());
       expect(Array.isArray(result)).toBe(true);
-      expect(result).toHaveLength(2);
+      expect(result).toHaveLength(3);
       expect(result[0].type).toBe("creation");
-      expect(result[1].type).toBe("update");
+      expect(result[1].type).toBe("level-assigned");
+      expect(result[2].type).toBe("update");
     });
 
     test("shows events after update", async () => {
@@ -358,8 +367,8 @@ describe("CLI commands", () => {
       expect(exitCode).toBe(0);
 
       const result = JSON.parse(stdout.trim());
-      expect(result).toHaveLength(3);
-      expect(result[2].type).toBe("update");
+      expect(result).toHaveLength(4);
+      expect(result[3].type).toBe("update");
     });
 
     test("prints NOT_FOUND error for non-existent id", async () => {
@@ -614,18 +623,22 @@ describe("CLI commands", () => {
       await runCLI("init");
       await runCLI("users", "register", "alice");
 
-      const { stdout } = await runCLI("users", "register", "alice");
+      const { stdout, stderr, exitCode } = await runCLI("users", "register", "alice");
 
-      const result = JSON.parse(stdout.trim());
+      expect(exitCode).toBe(8);
+      expect(stdout).toBe("");
+      const result = JSON.parse(stderr.trim());
       expect(result.result).toBe("USER_ALREADY_EXISTS");
     });
 
     test('rejects "anonymous" as reserved name', async () => {
       await runCLI("init");
 
-      const { stdout } = await runCLI("users", "register", "anonymous");
+      const { stdout, stderr, exitCode } = await runCLI("users", "register", "anonymous");
 
-      const result = JSON.parse(stdout.trim());
+      expect(exitCode).toBe(8);
+      expect(stdout).toBe("");
+      const result = JSON.parse(stderr.trim());
       expect(result.result).toBe("USER_ALREADY_EXISTS");
     });
   });
@@ -674,9 +687,10 @@ describe("CLI commands", () => {
     test("rejects non-existent user", async () => {
       await runCLI("init");
 
-      const { stderr, exitCode } = await runCLI("users", "revoke", "nonexistent");
+      const { stdout, stderr, exitCode } = await runCLI("users", "revoke", "nonexistent");
 
-      expect(exitCode).toBe(1);
+      expect(exitCode).toBe(9);
+      expect(stdout).toBe("");
 
       const result = JSON.parse(stderr.trim());
       expect(result.result).toBe("USER_NOT_FOUND");
@@ -1084,99 +1098,18 @@ describe("CLI commands", () => {
     });
   });
 
-  // ─── Next CLI Tests ────────────────────────────────────────────────
+  test("next is not registered; use list filters to select issues", async () => {
+    const { stdout, stderr, exitCode } = await runCLI("--help");
+    expect(exitCode).toBe(0);
+    expect(stderr).toBe("");
+    expect(stdout).not.toContain("next");
+    expect(stdout).toContain("list");
+    const listHelp = await runCLI("list", "--help");
+    expect(listHelp.stdout).toContain("--assignee");
+    expect(listHelp.stdout).toContain("--status-category");
 
-  describe("next", () => {
-    test("returns the best issue for a user", async () => {
-      await runCLI("init");
-      await runCLI("create", "Low Priority", "--assignee", "alice", "--priority", "5", "--status", "todo");
-      await runCLI("create", "High Priority", "--assignee", "alice", "--priority", "1", "--status", "todo");
-      await runCLI("create", "Medium Priority", "--assignee", "alice", "--priority", "3", "--status", "todo");
-
-      const { stdout, stderr, exitCode } = await runCLI("next", "alice");
-
-      expect(exitCode).toBe(0);
-      expect(stderr).toBe("");
-
-      const result = JSON.parse(stdout.trim());
-      expect(result.title).toBe("High Priority");
-      expect(result.assignee).toBe("alice");
-      expect(result.priority).toBe(1);
-    });
-
-    test("excludes blocked issues", async () => {
-      await runCLI("init");
-
-      const blocked = JSON.parse(
-        (await runCLI("create", "Blocked", "--assignee", "alice", "--priority", "1", "--status", "todo")).stdout.trim(),
-      );
-      await runCLI("create", "Unblocked", "--assignee", "alice", "--priority", "3", "--status", "todo");
-      const blocker = JSON.parse((await runCLI("create", "Blocker")).stdout.trim());
-
-      await runCLI("blockages", "add", blocked.id, "--by", blocker.id);
-
-      const { stdout, exitCode } = await runCLI("next", "alice");
-
-      expect(exitCode).toBe(0);
-
-      const result = JSON.parse(stdout.trim());
-      expect(result.title).toBe("Unblocked");
-    });
-
-    test("returns NO_ISSUES_AVAILABLE when no matching issues", async () => {
-      await runCLI("init");
-      await runCLI("create", "Bob's Issue", "--assignee", "bob", "--priority", "1");
-
-      const { stdout, exitCode } = await runCLI("next", "alice");
-
-      expect(exitCode).toBe(0);
-
-      const result = JSON.parse(stdout.trim());
-      expect(result.result).toBe("NO_ISSUES_AVAILABLE");
-      expect(result.message).toContain("alice");
-    });
-
-    test("prints NOT_INITIALIZED error when no .agentrack/ exists", async () => {
-      const { stderr, exitCode } = await runCLI("next", "alice");
-
-      expect(exitCode).toBe(1);
-
-      const result = JSON.parse(stderr.trim());
-      expect(result.result).toBe("NOT_INITIALIZED");
-    });
-
-    test("excludes done and closed issues", async () => {
-      await runCLI("init");
-      await runCLI("create", "Done Issue", "--assignee", "alice", "--status", "done");
-      await runCLI("create", "Closed Issue", "--assignee", "alice", "--status", "closed");
-      await runCLI("create", "Todo Issue", "--assignee", "alice", "--status", "todo", "--priority", "3");
-
-      const { stdout, exitCode } = await runCLI("next", "alice");
-
-      expect(exitCode).toBe(0);
-
-      const result = JSON.parse(stdout.trim());
-      expect(result.title).toBe("Todo Issue");
-    });
-
-    test("resolved blockage treated as unblocked", async () => {
-      await runCLI("init");
-
-      const issue = JSON.parse(
-        (await runCLI("create", "Previously Blocked", "--assignee", "alice", "--priority", "1", "--status", "todo"))
-          .stdout.trim(),
-      );
-      const blocker = JSON.parse((await runCLI("create", "Blocker")).stdout.trim());
-
-      await runCLI("blockages", "add", issue.id, "--by", blocker.id);
-      await runCLI("blockages", "resolve", issue.id, "--by", blocker.id);
-
-      const { stdout, exitCode } = await runCLI("next", "alice");
-
-      expect(exitCode).toBe(0);
-
-      const result = JSON.parse(stdout.trim());
-      expect(result.title).toBe("Previously Blocked");
-    });
+    const unknown = await runCLI("next", "alice");
+    expect(unknown.exitCode).not.toBe(0);
+    expect(unknown.stdout).toBe("");
   });
 });

@@ -83,15 +83,11 @@ describe("Tracker", () => {
       await tracker.blockagesAdd(issueA.id, { blockerIds: [issueB.id] });
 
       // Try to add B blocked by A → should detect cycle
-      try {
-        await tracker.blockagesAdd(issueB.id, { blockerIds: [issueA.id] });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("BLOCKAGE_CYCLE");
-        expect(e.exitCode).toBe(11);
-      }
+      const err = await tracker.blockagesAdd(issueB.id, { blockerIds: [issueA.id] });
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("BLOCKAGE_CYCLE");
+      expect(e.exitCode).toBe(11);
 
       // Verify no side effects: B should NOT be in blockedBy for A
       const deps = JSON.parse(
@@ -112,14 +108,10 @@ describe("Tracker", () => {
       await tracker.blockagesAdd(issueB.id, { blockerIds: [issueC.id] });
 
       // Try C blocked by A → cycle (C→B→A→... back to C)
-      try {
-        await tracker.blockagesAdd(issueC.id, { blockerIds: [issueA.id] });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("BLOCKAGE_CYCLE");
-      }
+      const err = await tracker.blockagesAdd(issueC.id, { blockerIds: [issueA.id] });
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("BLOCKAGE_CYCLE");
 
       // Verify C has no blockages
       const deps = JSON.parse(
@@ -132,30 +124,22 @@ describe("Tracker", () => {
       const blocker = await tracker.create({ title: "Blocker" });
       if (!("id" in blocker)) throw new Error("Create failed");
 
-      try {
-        await tracker.blockagesAdd("missing12345", { blockerIds: [blocker.id] });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_FOUND");
-        expect(e.exitCode).toBe(5);
-      }
+      const err = await tracker.blockagesAdd("missing12345", { blockerIds: [blocker.id] });
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_FOUND");
+      expect(e.exitCode).toBe(5);
     });
 
     test("blockagesAdd NOT_FOUND for blockerId", async () => {
       const blocked = await tracker.create({ title: "Blocked" });
       if (!("id" in blocked)) throw new Error("Create failed");
 
-      try {
-        await tracker.blockagesAdd(blocked.id, { blockerIds: ["missing12345"] });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_FOUND");
-        expect(e.exitCode).toBe(5);
-      }
+      const err = await tracker.blockagesAdd(blocked.id, { blockerIds: ["missing12345"] });
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_FOUND");
+      expect(e.exitCode).toBe(5);
     });
 
     test("blockagesResolve: marks as resolved in both maps, appends events", async () => {
@@ -193,15 +177,26 @@ describe("Tracker", () => {
       expect(result).toEqual({ result: "OK" });
     });
 
+    test("blockagesResolve rejects missing edges atomically without events", async () => {
+      const blocked = await tracker.create({ title: "Blocked" });
+      const blocker = await tracker.create({ title: "Blocker" });
+      const other = await tracker.create({ title: "Other" });
+      if (!("id" in blocked) || !("id" in blocker) || !("id" in other)) throw new Error("Create failed");
+      await tracker.blockagesAdd(blocked.id, { blockerIds: [blocker.id] });
+      const historyBefore = await tracker.history(blocked.id);
+      const depsBefore = readFileSync(join(testDir, ".agentrack", "dependencies.json"), "utf-8");
+
+      expect(await tracker.blockagesResolve(blocked.id, { blockerIds: [blocker.id, other.id] })).toMatchObject({ result: "NOT_FOUND" });
+
+      expect(await tracker.history(blocked.id)).toEqual(historyBefore);
+      expect(readFileSync(join(testDir, ".agentrack", "dependencies.json"), "utf-8")).toBe(depsBefore);
+    });
+
     test("blockagesResolve NOT_FOUND for blockedId", async () => {
-      try {
-        await tracker.blockagesResolve("missing12345", { blockerIds: ["blocker123"] });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_FOUND");
-      }
+      const err = await tracker.blockagesResolve("missing12345", { blockerIds: ["blocker123"] });
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_FOUND");
     });
 
     test("blockagesDelete: removes from both maps, appends events", async () => {
@@ -228,15 +223,26 @@ describe("Tracker", () => {
       expect(deleteEvent.content.blockerId).toBe(blocker.id);
     });
 
+    test("blockagesDelete rejects missing edges atomically without events", async () => {
+      const blocked = await tracker.create({ title: "Blocked" });
+      const blocker = await tracker.create({ title: "Blocker" });
+      const other = await tracker.create({ title: "Other" });
+      if (!("id" in blocked) || !("id" in blocker) || !("id" in other)) throw new Error("Create failed");
+      await tracker.blockagesAdd(blocked.id, { blockerIds: [blocker.id] });
+      const historyBefore = await tracker.history(blocked.id);
+      const depsBefore = readFileSync(join(testDir, ".agentrack", "dependencies.json"), "utf-8");
+
+      expect(await tracker.blockagesDelete(blocked.id, { blockerIds: [blocker.id, other.id] })).toMatchObject({ result: "NOT_FOUND" });
+
+      expect(await tracker.history(blocked.id)).toEqual(historyBefore);
+      expect(readFileSync(join(testDir, ".agentrack", "dependencies.json"), "utf-8")).toBe(depsBefore);
+    });
+
     test("blockagesDelete NOT_FOUND for blockedId", async () => {
-      try {
-        await tracker.blockagesDelete("missing12345", { blockerIds: ["blocker123"] });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_FOUND");
-      }
+      const err = await tracker.blockagesDelete("missing12345", { blockerIds: ["blocker123"] });
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_FOUND");
     });
 
     test("blockagesList: returns both blockedBy and blocks", async () => {
@@ -283,45 +289,28 @@ describe("Tracker", () => {
     });
 
     test("blockagesList NOT_FOUND for missing issue", async () => {
-      try {
-        await tracker.blockagesList("missing12345");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_FOUND");
-      }
+      const err = await tracker.blockagesList("missing12345");
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_FOUND");
     });
 
-    test("Auto-resolution: issue set to done → active blocks auto-resolved with system events", async () => {
+    test("status changes preserve active relationships and the blocked issue history", async () => {
       const blocked = await tracker.create({ title: "Blocked" });
       const blocker = await tracker.create({ title: "Blocker" });
       if (!("id" in blocked) || !("id" in blocker)) throw new Error("Create failed");
-
       await tracker.blockagesAdd(blocked.id, { blockerIds: [blocker.id] });
-
-      // Transition blocker to done
+      const history = await tracker.history(blocked.id);
       await tracker.update(blocker.id, { status: "done" });
-
-      // Verify deps are resolved
-      const deps = JSON.parse(
-        readFileSync(join(testDir, ".agentrack", "dependencies.json"), "utf-8"),
-      );
-      expect(deps.blockedBy[blocked.id][0].status).toBe("resolved");
-      expect(deps.blocks[blocker.id][0].status).toBe("resolved");
-
-      // Verify system event in blocked issue
-      const blockedEvents = JSON.parse(
-        readFileSync(join(testDir, ".agentrack", "issues", `${blocked.id}.json`), "utf-8"),
-      );
-      const autoEvent = blockedEvents[blockedEvents.length - 1];
-      expect(autoEvent.type).toBe("blockage-resolved");
-      expect(autoEvent.author).toBe("system");
-      expect(autoEvent.content.blockerId).toBe(blocker.id);
-      expect(autoEvent.content.reason).toContain("transitioned to done");
+      await tracker.update(blocker.id, { status: "closed" });
+      await tracker.update(blocker.id, { status: "todo" });
+      const deps = JSON.parse(readFileSync(join(testDir, ".agentrack", "dependencies.json"), "utf-8"));
+      expect(deps.blockedBy[blocked.id][0].status).toBe("active");
+      expect(deps.blocks[blocker.id][0].status).toBe("active");
+      expect(await tracker.history(blocked.id)).toEqual(history);
     });
 
-    test("Auto-resolution: issue set to closed → active blocks auto-resolved", async () => {
+    test("closed status leaves active blockages unchanged", async () => {
       const blocked = await tracker.create({ title: "Blocked" });
       const blocker = await tracker.create({ title: "Blocker", status: "done" });
       if (!("id" in blocked) || !("id" in blocker)) throw new Error("Create failed");
@@ -333,15 +322,14 @@ describe("Tracker", () => {
       const deps = JSON.parse(
         readFileSync(join(testDir, ".agentrack", "dependencies.json"), "utf-8"),
       );
-      expect(deps.blockedBy[blocked.id][0].status).toBe("resolved");
+      expect(deps.blockedBy[blocked.id][0].status).toBe("active");
 
       const blockedEvents = JSON.parse(
         readFileSync(join(testDir, ".agentrack", "issues", `${blocked.id}.json`), "utf-8"),
       );
       const autoEvent = blockedEvents[blockedEvents.length - 1];
-      expect(autoEvent.type).toBe("blockage-resolved");
-      expect(autoEvent.author).toBe("system");
-      expect(autoEvent.content.reason).toContain("transitioned to closed");
+      expect(autoEvent.type).toBe("blockage-added");
+      expect(autoEvent.author).toBe("anonymous");
     });
 
     test("Auto-resolution: no active blocks → no events appended", async () => {
@@ -358,7 +346,7 @@ describe("Tracker", () => {
       expect(Object.keys(deps.blocks)).toHaveLength(0);
     });
 
-    test("Auto-resolution: only resolves active blocks, not already resolved", async () => {
+    test("status changes do not modify active or resolved blockage history", async () => {
       const blocked1 = await tracker.create({ title: "Blocked 1" });
       const blocked2 = await tracker.create({ title: "Blocked 2" });
       const blocker = await tracker.create({ title: "Blocker" });
@@ -386,13 +374,13 @@ describe("Tracker", () => {
       );
       expect(blocked1EventsAfter).toHaveLength(blocked1EventCount);
 
-      // blocked2 should have auto-resolve event
+      // The blocker status update must not append an event to either blocked issue.
       const blocked2Events = JSON.parse(
         readFileSync(join(testDir, ".agentrack", "issues", `${blocked2.id}.json`), "utf-8"),
       );
-      const autoEvent = blocked2Events[blocked2Events.length - 1];
-      expect(autoEvent.type).toBe("blockage-resolved");
-      expect(autoEvent.author).toBe("system");
+      expect(blocked2Events).toHaveLength(4);
+      const deps = JSON.parse(readFileSync(join(testDir, ".agentrack", "dependencies.json"), "utf-8"));
+      expect(deps.blockedBy[blocked2.id][0].status).toBe("active");
     });
 
     test("Impact score in list sort: issues sorted by priority → impact → age", async () => {
@@ -429,14 +417,10 @@ describe("Tracker", () => {
       );
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.blockagesAdd("missing12345", { blockerIds: ["blocker123"] });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_INITIALIZED");
-      }
+      const err = await uninitTracker.blockagesAdd("missing12345", { blockerIds: ["blocker123"] });
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_INITIALIZED");
       rmSync(uninitDir, { recursive: true, force: true });
     });
 
@@ -447,14 +431,10 @@ describe("Tracker", () => {
       );
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.blockagesList("missing12345");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_INITIALIZED");
-      }
+      const err = await uninitTracker.blockagesList("missing12345");
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_INITIALIZED");
       rmSync(uninitDir, { recursive: true, force: true });
     });
   });
@@ -558,15 +538,11 @@ describe("Tracker", () => {
       if (!("id" in issue)) throw new Error("Create failed");
 
       setAuthMode("strict");
-      try {
-        await tracker.blockagesList(issue.id);
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("TOKEN_REQUIRED");
-        expect(e.exitCode).toBe(2);
-      }
+      const err = await tracker.blockagesList(issue.id);
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("TOKEN_REQUIRED");
+      expect(e.exitCode).toBe(2);
     });
 
     test("strict mode: blockagesAdd without token returns TOKEN_REQUIRED", async () => {

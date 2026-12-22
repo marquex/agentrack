@@ -15,9 +15,12 @@ import type {
 // ─── Init ───────────────────────────────────────────────────────────
 
 /** Result of initializing a new tracker directory. */
-export type InitResult =
-  | { result: "OK"; path: string }
-  | { result: "ALREADY_INITIALIZED"; path: string };
+export type InitResult = { result: "OK"; path: string } | AgentrackError;
+
+// ─── Configuration ──────────────────────────────────────────────────
+
+export type ConfigurationViewResult = import("./config").ConfigFile | AgentrackError;
+export type ConfigurationUpdateResult = { result: "OK" } | AgentrackError;
 
 // ─── Create ─────────────────────────────────────────────────────────
 
@@ -31,12 +34,14 @@ export interface CreateParams {
   assignee?: string;
   /** Optional tags, defaults to []. */
   tags?: string[];
-  /** Initial status, defaults to "idea". */
+  /** Initial status, defaults to "idea"; configured status names are strings. */
   status?: IssueStatus;
   /** Priority 1-5, defaults to 3. */
   priority?: 1 | 2 | 3 | 4 | 5;
   /** Optional parent issue ID for hierarchy. */
   parentId?: IssueId | null;
+  /** Optional level assertion; must match the parent-derived level. */
+  level?: number;
   /** Custom file path for the issue (relative to tracker dir). */
   path?: string;
   /** Override author (resolved by auth layer if not provided). */
@@ -54,7 +59,7 @@ export interface UpdateParams {
   title?: string;
   /** New description. */
   description?: string;
-  /** New status. */
+  /** New status; configured status names are strings. */
   status?: IssueStatus;
   /** New assignee, or null to clear. */
   assignee?: string | null;
@@ -62,7 +67,7 @@ export interface UpdateParams {
   tags?: string[];
   /** New priority (1-5). */
   priority?: 1 | 2 | 3 | 4 | 5;
-  /** New parent ID, null to detach from parent. */
+  /** New parent ID, null to detach from parent. Must preserve the stored level. */
   parentId?: IssueId | null;
   /** Override author (resolved by auth layer if not provided). */
   author?: string;
@@ -75,8 +80,10 @@ export type UpdateResult = { result: "OK" } | AgentrackError;
 
 /** Parameters for listing issues with optional filters. */
 export interface ListParams {
-  /** Filter by status. "open" = all except closed. */
-  status?: IssueStatus | "open";
+  /** Exact status-name filter. */
+  status?: IssueStatus;
+  /** Filter by configured status category. */
+  statusCategory?: import("./config").StatusCategory;
   /** Filter by assignee name. */
   assignee?: string;
   /** AND filter — issue must have ALL specified tags. */
@@ -86,17 +93,12 @@ export interface ListParams {
 }
 
 /** Result of listing issues — sorted by priority ASC, impact DESC, id ASC. */
-export type ListResult = IndexEntry[];
+export type ListResult = IndexEntry[] | AgentrackError;
 
 // ─── View ───────────────────────────────────────────────────────────
 
 /** Result of viewing an issue's full computed state. */
 export type ViewResult = ComputedIssue | AgentrackError;
-
-// ─── Next ───────────────────────────────────────────────────────────
-
-/** Result of the next command — the recommended issue to work on, or no issues available. */
-export type NextResult = ComputedIssue | { result: "NO_ISSUES_AVAILABLE"; message: string };
 
 // ─── Events ─────────────────────────────────────────────────────────
 
@@ -209,15 +211,13 @@ export type BlockagesListResult = BlockageInfo | AgentrackError;
 // ─── Users ──────────────────────────────────────────────────────────
 
 /** Result of registering a new user. */
-export type UsersRegisterResult =
-  | { result: "OK"; name: string; token: string }
-  | { result: "USER_ALREADY_EXISTS"; message: string };
+export type UsersRegisterResult = { result: "OK"; name: string; token: string } | AgentrackError;
 
 /** Result of listing users — tokens are never included. */
-export type UsersListResult = UserInfo[];
+export type UsersListResult = UserInfo[] | AgentrackError;
 
 /** Result of revoking a user. */
-export type UsersRevokeResult = { result: "OK" } | { result: "USER_NOT_FOUND"; message: string };
+export type UsersRevokeResult = { result: "OK" } | AgentrackError;
 
 /** Parameters for regenerating a user token (self-service only). */
 export interface UsersRegenerateParams {
@@ -230,30 +230,56 @@ export interface UsersRegenerateParams {
 }
 
 /** Result of regenerating a user token (self-service only). */
-export type UsersRegenerateResult =
-  | { result: "OK"; name: string; token: string }
-  | { result: "USER_NOT_FOUND"; message: string }
-  | { result: "INVALID_TOKEN"; message: string };
+export type UsersRegenerateResult = { result: "OK"; name: string; token: string } | AgentrackError;
 
 // ─── Worktree ────────────────────────────────────────────────────────
 
-/** Result of initializing a git worktree for agentrack data. */
-export interface WorktreeInitResult {
-  scenario: "fresh" | "join" | "already_initialized";
-  path: string;
-}
+/** Successful fresh initialization, including whether origin publication was confirmed. */
+export type WorktreeInitSuccess =
+  | {
+      scenario: "fresh";
+      path: string;
+      published: boolean;
+      remote: "configured" | "not-configured";
+    }
+  | { scenario: "join" | "already_initialized"; path: string };
 
-/** Result of pushing agentrack data to remote. */
-export interface WorktreeSyncResult {
+/** Result of initializing a git worktree for agentrack data. */
+export type WorktreeInitResult = WorktreeInitSuccess | AgentrackError;
+
+/** Successful result of pushing agentrack data to remote. */
+export interface WorktreeSyncSuccess {
   synced: boolean;
   commitCount?: number;
   message?: string;
+  /** Local HEAD after staging/commit; this does not imply publication. */
+  localCommit?: string;
+  /** True only when the existing git push command succeeded. */
+  published?: boolean;
+  /** Observation persistence failure, independent of Git outcome. */
+  observationError?: string;
 }
 
-/** Result of pulling agentrack data from remote. */
-export interface WorktreePullResult {
+/** Sync failures may carry a failure to persist local observation evidence. */
+export type WorktreeSyncError = AgentrackError & {
+  /** Observation persistence failure, independent of the Git outcome. */
+  observationError?: string;
+};
+
+/** Result of pushing agentrack data to remote. */
+export type WorktreeSyncResult = WorktreeSyncSuccess | WorktreeSyncError;
+
+/** Successful result of pulling agentrack data from remote. */
+export interface WorktreePullSuccess {
   updated: boolean;
+  localCommit?: string;
+  /** Best-effort warning that pull succeeded but local result inspection failed. */
+  warning?: string;
+  /** Observation persistence failure, independent of Git outcome. */
+  observationError?: string;
 }
+
+export type WorktreePullResult = WorktreePullSuccess | WorktreeSyncError;
 
 // ─── Mentions ──────────────────────────────────────────────────────
 

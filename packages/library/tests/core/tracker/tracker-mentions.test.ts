@@ -430,14 +430,10 @@ describe("Tracker mentions integration", () => {
       const uninitTracker = new Tracker(
         join(tmpdir(), `uninit-${Date.now()}`),
       );
-      try {
-        await uninitTracker.mentionsList("alice");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        if (err instanceof AgentrackError) {
-          expect(err.result).toBe("NOT_INITIALIZED");
-        }
+      const err = await uninitTracker.mentionsList("alice");
+      expect(err).toBeInstanceOf(AgentrackError);
+      if (err instanceof AgentrackError) {
+        expect(err.result).toBe("NOT_INITIALIZED");
       }
     });
 
@@ -588,14 +584,10 @@ describe("Tracker mentions integration", () => {
       const uninitTracker = new Tracker(
         join(tmpdir(), `uninit-${Date.now()}`),
       );
-      try {
-        await uninitTracker.mentionsView("anyid");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        if (err instanceof AgentrackError) {
-          expect(err.result).toBe("NOT_INITIALIZED");
-        }
+      const err = await uninitTracker.mentionsView("anyid");
+      expect(err).toBeInstanceOf(AgentrackError);
+      if (err instanceof AgentrackError) {
+        expect(err.result).toBe("NOT_INITIALIZED");
       }
     });
   });
@@ -700,14 +692,10 @@ describe("Tracker mentions integration", () => {
       const uninitTracker = new Tracker(
         join(tmpdir(), `uninit-${Date.now()}`),
       );
-      try {
-        await uninitTracker.mentionsRead("anyid");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        if (err instanceof AgentrackError) {
-          expect(err.result).toBe("NOT_INITIALIZED");
-        }
+      const err = await uninitTracker.mentionsRead("anyid");
+      expect(err).toBeInstanceOf(AgentrackError);
+      if (err instanceof AgentrackError) {
+        expect(err.result).toBe("NOT_INITIALIZED");
       }
     });
   });
@@ -807,14 +795,10 @@ describe("Tracker mentions integration", () => {
       const uninitTracker = new Tracker(
         join(tmpdir(), `uninit-${Date.now()}`),
       );
-      try {
-        await uninitTracker.mentionsUnread("anyid");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        if (err instanceof AgentrackError) {
-          expect(err.result).toBe("NOT_INITIALIZED");
-        }
+      const err = await uninitTracker.mentionsUnread("anyid");
+      expect(err).toBeInstanceOf(AgentrackError);
+      if (err instanceof AgentrackError) {
+        expect(err.result).toBe("NOT_INITIALIZED");
       }
     });
   });
@@ -886,14 +870,10 @@ describe("Tracker mentions integration", () => {
       const uninitTracker = new Tracker(
         join(tmpdir(), `uninit-${Date.now()}`),
       );
-      try {
-        await uninitTracker.mentionsRebuild();
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        if (err instanceof AgentrackError) {
-          expect(err.result).toBe("NOT_INITIALIZED");
-        }
+      const err = await uninitTracker.mentionsRebuild();
+      expect(err).toBeInstanceOf(AgentrackError);
+      if (err instanceof AgentrackError) {
+        expect(err.result).toBe("NOT_INITIALIZED");
       }
     });
   });

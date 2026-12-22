@@ -47,7 +47,7 @@ export const ErrorCodes = {
   INVALID_PARAMS: { result: "INVALID_PARAMS", exitCode: 10 },
   /** Adding blockage would create a dependency cycle. */
   BLOCKAGE_CYCLE: { result: "BLOCKAGE_CYCLE", exitCode: 11 },
-  /** Hierarchy constraint violated (e.g. adding child to closed parent). */
+  /** An explicit hierarchy or reference constraint was violated. */
   HIERARCHY_CONSTRAINT: { result: "HIERARCHY_CONSTRAINT", exitCode: 12 },
   /** Not inside a git repository. */
   NOT_A_GIT_REPO: { result: "NOT_A_GIT_REPO", exitCode: 13 },
@@ -69,4 +69,30 @@ export const ErrorCodes = {
   MENTION_ACCESS_DENIED: { result: "MENTION_ACCESS_DENIED", exitCode: 21 },
   /** Custom event type collides with a reserved agentrack event type. */
   RESERVED_EVENT_TYPE: { result: "RESERVED_EVENT_TYPE", exitCode: 22 },
+  /** Commit decision may be durable but roll-forward recovery did not complete. */
+  COMMIT_OUTCOME_UNKNOWN: { result: "COMMIT_OUTCOME_UNKNOWN", exitCode: 23 },
+  /** A transaction journal must be inspected or recovered before retrying. */
+  TRANSACTION_RECOVERY_REQUIRED: { result: "TRANSACTION_RECOVERY_REQUIRED", exitCode: 24 },
 } as const;
+
+/** A local transaction journal needs operator/restart recovery before retrying. */
+export class TransactionRecoveryError extends AgentrackError {
+  readonly retryGuidance =
+    "Do not retry the operation until transaction recovery succeeds. Preserve the journal and inspect it before manual intervention.";
+  readonly journalPath!: string;
+  readonly transactionId?: string;
+
+  constructor(journalPath: string, options?: ErrorOptions, transactionId?: string) {
+    super(
+      ErrorCodes.TRANSACTION_RECOVERY_REQUIRED.result,
+      "A tracker transaction requires recovery. Do not retry the operation until recovery succeeds; preserve and inspect the transaction journal before manual intervention.",
+      ErrorCodes.TRANSACTION_RECOVERY_REQUIRED.exitCode,
+    );
+    this.name = "TransactionRecoveryError";
+    if (options?.cause !== undefined) this.cause = options.cause;
+    // Keep local paths out of ordinary public/API serialization; available to internal recovery tooling.
+    Object.defineProperty(this, "journalPath", { enumerable: false, value: journalPath });
+    if (transactionId !== undefined)
+      Object.defineProperty(this, "transactionId", { enumerable: true, value: transactionId });
+  }
+}

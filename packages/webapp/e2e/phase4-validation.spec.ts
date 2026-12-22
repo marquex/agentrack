@@ -219,30 +219,24 @@ test.describe("Backend: POST /api/users/:name/regenerate", () => {
 // ═══════════════════════════════════════════════════════════════════════
 
 test.describe("Backend: POST /api/sync/push", () => {
-  test("pushes worktree changes successfully — BUG-2 fixed", async ({
-    request,
-  }) => {
+  test("plain tracker push fails actionably without claiming it synced", async ({ request }) => {
     const response = await request.post(`${BASE}/api/sync/push`);
-    // BUG-2 fixed: the sync route now resolves the project root correctly,
-    // so pushWorktree runs against the agentrack repo and succeeds.
-    expect(response.status()).toBe(200);
+    expect(response.status()).toBe(400);
     const body = await response.json();
-    expect(body.synced).toBe(true);
+    expect(body).toMatchObject({ error: true, code: "NOT_A_GIT_REPO" });
+    expect(body.message).toMatch(/git/i);
+    expect(body.synced).not.toBe(true);
   });
 });
 
 test.describe("Backend: POST /api/sync/pull", () => {
-  test("pulls remote changes successfully — BUG-2 fixed", async ({
-    request,
-  }) => {
+  test("plain tracker pull fails actionably without claiming it is up to date", async ({ request }) => {
     const response = await request.post(`${BASE}/api/sync/pull`);
-    // BUG-2 fixed: the sync route now resolves the project root correctly,
-    // so pullWorktree runs against the agentrack repo and succeeds.
-    // `updated` reflects whether remote had new commits; false is a valid
-    // success (worktree already up-to-date).
-    expect(response.status()).toBe(200);
+    expect(response.status()).toBe(400);
     const body = await response.json();
-    expect(typeof body.updated).toBe("boolean");
+    expect(body).toMatchObject({ error: true, code: "NOT_A_GIT_REPO" });
+    expect(body.message).toMatch(/git/i);
+    expect(body.updated).not.toBe(false);
   });
 });
 
@@ -364,6 +358,27 @@ test.describe("Frontend: Register User Dialog", () => {
     await expect(
       page.locator('input[placeholder="User name"]')
     ).toBeVisible();
+  });
+
+  test("shows strict-auth rejection when registration has no credential", async ({ page }) => {
+    await page.route("**/api/users", async (route) => {
+      if (route.request().method() === "GET") {
+        await route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
+      } else {
+        await route.fulfill({
+          status: 403,
+          contentType: "application/json",
+          body: JSON.stringify({ error: true, code: "TOKEN_REQUIRED", message: "A token is required in strict authentication mode." }),
+        });
+      }
+    });
+    await gotoUsersPage(page);
+    await page.getByRole("button", { name: /Register User/ }).click();
+    await page.getByPlaceholder("User name").fill("strict-user");
+    await page.getByRole("dialog").getByRole("button", { name: "Register" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("alert")).toHaveText("A token is required in strict authentication mode.");
+    await expect(dialog.getByRole("heading", { name: "Register New User" })).toBeVisible();
   });
 
   test("registers a user and shows token dialog", async ({ page }) => {
@@ -512,6 +527,25 @@ test.describe("Frontend: Revoke User", () => {
     ).toBeVisible({ timeout: 5000 });
   });
 
+  test("shows revoke failure inside its confirmation dialog", async ({ page, request }) => {
+    const name = `strict-revoke-${uniqueId()}`;
+    await request.post(`${BASE}/api/users`, { data: { name } });
+    await page.route(`**/api/users/${name}`, async (route) => {
+      await route.fulfill({
+        status: 403,
+        contentType: "application/json",
+        body: JSON.stringify({ error: true, code: "TOKEN_REQUIRED", message: "A token is required in strict authentication mode." }),
+      });
+    });
+    await gotoUsersPage(page);
+    await expect(page.getByText(name)).toBeVisible();
+    const userRow = page.locator(".divide-y > div").filter({ hasText: name });
+    await userRow.getByRole("button", { name: "Revoke" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("button", { name: "Revoke" }).click();
+    await expect(dialog.getByRole("alert")).toHaveText("A token is required in strict authentication mode.");
+  });
+
   test("revokes user via confirm dialog and removes from list", async ({
     page,
     request,
@@ -593,22 +627,23 @@ test.describe("Frontend: Regenerate Token", () => {
 
     await expect(page.getByText(name)).toBeVisible({ timeout: 10000 });
 
-    // Click Regenerate Token — will fail due to BUG-1
+    // Confirm regeneration; this endpoint currently rejects the unauthenticated request.
+    const userRow = page.locator(".divide-y > div").filter({ hasText: name });
+    await userRow.getByRole("button", { name: /Regenerate Token/ }).click();
+    const regenDialog = page.getByRole("dialog");
     const regenPromise = page.waitForResponse(
       (resp) =>
         resp.url().includes("/regenerate") &&
         resp.request().method() === "POST",
       { timeout: 10000 }
     );
-    await page
-      .getByRole("button", { name: /Regenerate Token/ })
-      .first()
-      .click();
+    await regenDialog.getByRole("button", { name: /Regenerate Token/ }).click();
     const regenResponse = await regenPromise;
 
     // BUG-1: The regenerate endpoint returns 401 because the server
     // doesn't forward the user's token for auth resolution.
     expect(regenResponse.status()).toBe(401);
+    await expect(regenDialog.getByRole("alert")).toBeVisible();
   });
 });
 
@@ -628,7 +663,7 @@ test.describe("Frontend: Sync Buttons", () => {
     ).toBeVisible({ timeout: 10000 });
   });
 
-  test("Push button triggers sync push API call — succeeds (BUG-2 fixed)", async ({
+  test("Push button triggers sync and presents the plain-tracker failure", async ({
     page,
   }) => {
     await gotoAndWaitForIssues(page);
@@ -640,14 +675,14 @@ test.describe("Frontend: Sync Buttons", () => {
     await page.getByRole("button", { name: /Push/ }).click();
     const pushResponse = await pushPromise;
 
-    // BUG-2 fixed: the sync route resolves the project root correctly,
-    // so push succeeds.
-    expect(pushResponse.status()).toBe(200);
+    expect(pushResponse.status()).toBe(400);
     const pushBody = await pushResponse.json();
-    expect(pushBody.synced).toBe(true);
+    expect(pushBody).toMatchObject({ error: true, code: "NOT_A_GIT_REPO" });
+    expect(pushBody.synced).not.toBe(true);
+    await expect(page.getByText(/git repository/i)).toBeVisible({ timeout: 5000 });
   });
 
-  test("Pull button triggers sync pull API call — succeeds (BUG-2 fixed)", async ({
+  test("Pull button triggers sync and presents the plain-tracker failure", async ({
     page,
   }) => {
     await gotoAndWaitForIssues(page);
@@ -659,27 +694,28 @@ test.describe("Frontend: Sync Buttons", () => {
     await page.getByRole("button", { name: /Pull/ }).click();
     const pullResponse = await pullPromise;
 
-    // BUG-2 fixed: same root cause as push, now resolved.
-    // `updated` may be false when the worktree is already up-to-date,
-    // which is still a successful pull.
-    expect(pullResponse.status()).toBe(200);
+    expect(pullResponse.status()).toBe(400);
     const pullBody = await pullResponse.json();
-    expect(typeof pullBody.updated).toBe("boolean");
+    expect(pullBody).toMatchObject({ error: true, code: "NOT_A_GIT_REPO" });
+    expect(pullBody.updated).not.toBe(false);
+    await expect(page.getByText(/git repository/i)).toBeVisible({ timeout: 5000 });
   });
 
-  test("buttons re-enable after successful sync", async ({ page }) => {
+  test("buttons re-enable after failed sync and keep failure feedback", async ({ page }) => {
     await gotoAndWaitForIssues(page);
 
     const pushBtn = page.getByRole("button", { name: /Push/ });
     const pullBtn = page.getByRole("button", { name: /Pull/ });
 
-    // Click push — succeeds now that BUG-2 is fixed
+    // The operation fails because this fixture intentionally has no Git repo.
     const pushPromise = page.waitForResponse(
       (resp) => resp.url().includes("/api/sync/push"),
       { timeout: 10000 }
     );
     await pushBtn.click();
-    await pushPromise;
+    const response = await pushPromise;
+    expect(response.status()).toBe(400);
+    await expect(page.getByText(/git repository/i)).toBeVisible({ timeout: 5000 });
 
     // After sync completes, buttons should re-enable
     await expect(pushBtn).toBeEnabled({ timeout: 5000 });

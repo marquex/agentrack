@@ -12,12 +12,24 @@ export async function pushAction(options?: { message?: string }): Promise<void> 
   try {
     const cwd = process.cwd();
     const opts = resolveWorktreeOptions(cwd);
+    if (opts instanceof AgentrackError) throw opts;
     const result = pushWorktree(cwd, options?.message, opts);
+    if (result instanceof AgentrackError) {
+      writeStderr({
+        result: result.result,
+        message: result.message,
+        ...(result.observationError && { observationError: result.observationError }),
+      });
+      process.exit(result.exitCode);
+    }
     writeStdout({
       result: "OK",
       synced: result.synced,
       ...(result.commitCount !== undefined && { commitCount: result.commitCount }),
       ...(result.message && { message: result.message }),
+      ...(result.localCommit && { localCommit: result.localCommit }),
+      ...(result.published !== undefined && { published: result.published }),
+      ...(result.observationError && { observationError: result.observationError }),
     });
     process.exit(0);
   } catch (err) {

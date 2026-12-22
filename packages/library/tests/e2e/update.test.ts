@@ -64,7 +64,7 @@ describe("E2E: update", () => {
     assertError(result, "NOT_FOUND", 5);
   });
 
-  test("clears parentId with 'null' string", async () => {
+  test("rejects detaching a child when it would change its level", async () => {
     // Create parent first
     const parentId = extractId(await runAgt(["create", "Parent"], dir));
     const issueId = extractId(
@@ -73,10 +73,11 @@ describe("E2E: update", () => {
 
     const result = await runAgt(["update", issueId, "--parentId", "null"], dir);
 
-    expect(result.exitCode).toBe(0);
+    assertError(result, "HIERARCHY_CONSTRAINT", 12);
 
     const viewResult = await runAgt(["view", issueId], dir);
     const viewParsed = parseJson(viewResult.stdout);
-    expect(viewParsed.parentId).toBeNull();
+    expect(viewParsed.parentId).toBe(parentId);
+    expect(viewParsed.level).toBe(1);
   });
 });

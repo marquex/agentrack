@@ -1,22 +1,13 @@
-import { AgentrackError } from "../../core/errors";
-import { Tracker } from "../../core/tracker";
-import { writeStderr, writeStdout } from "../output";
+import { writeStderr } from "../output";
 
 /**
- * Handler for the `agt next <userName>` command.
+ * Retained for compatibility with internal imports; `next` is no longer a
+ * registered CLI command or supported Tracker operation.
  */
-export async function nextAction(userName: string): Promise<void> {
-  try {
-    const tracker = new Tracker();
-    const result = await tracker.next(userName);
-    writeStdout(result);
-    process.exit(0);
-  } catch (err) {
-    if (err instanceof AgentrackError) {
-      writeStderr({ result: err.result, message: err.message });
-      process.exit(err.exitCode);
-    }
-    writeStderr({ result: "INTERNAL_ERROR", message: (err as Error).message });
-    process.exit(1);
-  }
+export async function nextAction(_userName: string): Promise<void> {
+  writeStderr({
+    result: "UNSUPPORTED_COMMAND",
+    message: "`agt next` is no longer supported. Use `agt list` with filters such as --assignee and --status-category.",
+  });
+  process.exit(1);
 }

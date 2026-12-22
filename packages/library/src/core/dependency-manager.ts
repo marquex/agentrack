@@ -1,21 +1,29 @@
 import { join } from "node:path";
 import type { BlockageEntry, DependenciesFile, IssueId } from "../types";
 import { atomicWriteJSON, readJSON } from "./file-io";
+import type { TransactionContext } from "./transaction";
 
 const DEPS_FILE = "dependencies.json";
 
 /**
  * Read dependencies.json from the tracker directory.
  */
-export async function readDependencies(trackerDir: string): Promise<DependenciesFile> {
-  return readJSON<DependenciesFile>(join(trackerDir, DEPS_FILE));
+export async function readDependencies(
+  trackerDir: string,
+  context?: TransactionContext,
+): Promise<DependenciesFile> {
+  return readJSON<DependenciesFile>(join(trackerDir, DEPS_FILE), context);
 }
 
 /**
  * Write dependencies.json atomically.
  */
-export async function writeDependencies(trackerDir: string, deps: DependenciesFile): Promise<void> {
-  await atomicWriteJSON(join(trackerDir, DEPS_FILE), deps);
+export async function writeDependencies(
+  trackerDir: string,
+  deps: DependenciesFile,
+  context?: TransactionContext,
+): Promise<void> {
+  await atomicWriteJSON(join(trackerDir, DEPS_FILE), deps, context);
 }
 
 /**

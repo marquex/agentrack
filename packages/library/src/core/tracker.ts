@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { join, resolve, relative } from "node:path";
 import type {
   BlockagesAddParams,
   BlockagesAddResult,
@@ -16,6 +16,8 @@ import type {
   CommentUpdateParams,
   CommentUpdateResult,
   ConfigFile,
+  ConfigurationUpdateResult,
+  ConfigurationViewResult,
   CreateParams,
   CreateResult,
   DependenciesFile,
@@ -26,7 +28,6 @@ import type {
   EventsListResult,
   HistoryResult,
   IndexEntry,
-  IndexFile,
   InitResult,
   IssueDeleteParams,
   IssueDeleteResult,
@@ -41,7 +42,6 @@ import type {
   MentionsRebuildResult,
   MentionsUnreadResult,
   MentionsViewResult,
-  NextResult,
   UpdateParams,
   UpdateResult,
   UserEntry,
@@ -53,12 +53,23 @@ import type {
   UsersRevokeResult,
   ViewResult,
 } from "../types";
-import { isReservedEventType, isUpdateEvent } from "../types";
+import { isReservedEventType } from "../types";
 import { resolveAuthor } from "./auth";
 import { ErrorCodes, AgentrackError } from "./errors";
 import { appendEvent, computeComments, computeState, replayEvents } from "./events";
 import { atomicWriteJSON, readJSON } from "./file-io";
+import { initializePlainTracker } from "./tracker-init";
 import { generateCommentId, generateId } from "./id";
+import {
+  getLevelStatuses,
+  getStatusCategory,
+  validateLevel,
+  validateLevelConfiguration,
+  isValidStatus,
+  matchesStatusFilter,
+  validateConfigurationCompatibility,
+  type LevelConfiguration,
+} from "./level-config";
 import {
   addChild,
   findEntry,
@@ -67,11 +78,18 @@ import {
   readIndex,
   removeChild,
   removeEntry,
+  reclassifyIndex,
   updateEntry,
   writeIndex,
 } from "./index-manager";
-import { resolveTrackerDir } from "./resolution";
-import { resolveWorktreeOptions } from "./branch-config";
+import { resolveTrackerDirUnsafe as resolveTrackerDir } from "./resolution";
+import { resolveWorktreeOptionsUnsafe as resolveWorktreeOptions } from "./branch-config";
+import { roadmapsService, milestonesTriggeringIssue } from "./roadmaps";
+import type { MilestoneCreateInput, MilestoneRecord, MilestoneUpdateInput, RemainingWorkResult, RoadmapRecord } from "./roadmaps";
+import { SessionReferencesService, type SessionReference, type SessionReferenceInput } from "./session-references";
+import { runTrackerOperation } from "./tracker-transaction";
+import { withPublicErrorsAsync } from "./public-errors";
+import { currentTransactionContext } from "./transaction-context";
 import {
   addBlockage,
   deleteBlockage,
@@ -85,61 +103,13 @@ import {
 import {
   addMentionEntries,
   extractMentions,
-  findMentionById,
-  readMentionsFile,
+  findMentionByIdWithContext,
+  readMentionsFileWithContext,
   rebuildMentionsIndex,
   removeCommentMentions,
   removeIssueMentions,
   writeMentionsFile,
 } from "./mentions";
-import {
-  computeUpwardPromotions,
-  isStatusAfter,
-  validateNewChild,
-  validateParentStatusChange,
-} from "./hierarchy";
-
-/**
- * Read dependencies.json synchronously (used inside sort comparator).
- */
-function readDependenciesSync(trackerDir: string): DependenciesFile {
-  const contents = readFileSync(join(trackerDir, "dependencies.json"), "utf-8");
-  return JSON.parse(contents) as DependenciesFile;
-}
-
-/**
- * Default config.json contents.
- */
-const DEFAULT_CONFIG: ConfigFile = {
-  auth: {
-    mode: "open",
-    defaultUser: "anonymous",
-  },
-};
-
-/**
- * Default index.json contents.
- */
-const DEFAULT_INDEX: IndexFile = {
-  open: [],
-  closed: [],
-  childrenOf: {},
-};
-
-/**
- * Default dependencies.json contents.
- */
-const DEFAULT_DEPENDENCIES: DependenciesFile = {
-  blockedBy: {},
-  blocks: {},
-};
-
-/**
- * Default users.json contents.
- */
-const DEFAULT_USERS: UsersFile = {
-  users: [],
-};
 
 /**
  * Generate a token: tk_ + 8 random alphanumeric characters.
@@ -148,45 +118,75 @@ function generateToken(): string {
   return `tk_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-/**
- * Recursively auto-close done children when a parent is closed.
- * Appends system-authored events to each child's issue file and updates the index.
- * Returns the updated index.
- */
-async function cascadeClose(
-  index: IndexFile,
-  issueId: IssueId,
+/** Resolve levels from authoritative events in v1, or parent chains for untouched legacy data. */
+async function readIssueLevels(
   trackerDir: string,
-): Promise<IndexFile> {
-  const childIds = getChildren(index, issueId);
-  let currentIndex = index;
-
-  for (const childId of childIds) {
-    const childEntry = findEntry(currentIndex, childId);
-    if (!childEntry || childEntry.status !== "done") continue;
-
-    const now = new Date().toISOString();
-    const event: Event = {
-      type: "update",
-      timestamp: now,
-      author: "system",
-      content: {
-        status: "closed",
-        reason: "auto-closed: parent closed",
-      },
-    };
-
-    const childPath = join(trackerDir, childEntry.path);
-    await appendEvent(childPath, event);
-
-    currentIndex = updateEntry(currentIndex, childId, { status: "closed" });
-
-    // Recursively cascade to the child's own children
-    currentIndex = await cascadeClose(currentIndex, childId, trackerDir);
+  index: Awaited<ReturnType<typeof readIndex>>,
+  config: LevelConfiguration,
+): Promise<Map<IssueId, number>> {
+  const markerPath = join(trackerDir, ".agentrack-format.json");
+  let formatVersion = 0;
+  if (existsSync(markerPath)) {
+    const marker = await readJSON<{ formatVersion?: unknown }>(markerPath);
+    if (marker.formatVersion !== 1) {
+      throw new AgentrackError(
+        ErrorCodes.INVALID_STATE.result,
+        `Unsupported tracker format version '${String(marker.formatVersion)}'.`,
+        ErrorCodes.INVALID_STATE.exitCode,
+      );
+    }
+    formatVersion = 1;
   }
-
-  return currentIndex;
+  const entries = [...index.open, ...index.closed];
+  const computed = new Map<IssueId, ReturnType<typeof computeState>>();
+  for (const entry of entries) {
+    const events = await replayEvents(join(trackerDir, entry.path));
+    const levelEvents = events.filter((event) => event.type === "level-assigned");
+    const state = computeState(events, entry.id);
+    if (formatVersion === 1 && (levelEvents.length !== 1 || state.level === undefined)) {
+      throw new AgentrackError(
+        ErrorCodes.INVALID_STATE.result,
+        `Issue '${entry.id}' must have exactly one authoritative level-assigned event.`,
+        ErrorCodes.INVALID_STATE.exitCode,
+      );
+    }
+    if (formatVersion === 0 && levelEvents.length > 0) {
+      throw new AgentrackError(
+        ErrorCodes.INVALID_STATE.result,
+        `Legacy issue '${entry.id}' contains level metadata without format version 1. Run explicit migration.`,
+        ErrorCodes.INVALID_STATE.exitCode,
+      );
+    }
+    computed.set(entry.id, state);
+  }
+  const levels = new Map<IssueId, number>();
+  const visit = (id: IssueId, visiting = new Set<IssueId>()): number => {
+    const existing = levels.get(id);
+    if (existing !== undefined) return existing;
+    if (visiting.has(id)) throw new AgentrackError(ErrorCodes.HIERARCHY_CONSTRAINT.result, `Hierarchy cycle includes '${id}'.`, ErrorCodes.HIERARCHY_CONSTRAINT.exitCode);
+    const state = computed.get(id);
+    if (!state) throw new AgentrackError(ErrorCodes.NOT_FOUND.result, `Parent issue '${id}' was not found.`, ErrorCodes.NOT_FOUND.exitCode);
+    const next = new Set(visiting).add(id);
+    const level = formatVersion === 1 ? state.level! : state.parentId === null ? 0 : visit(state.parentId, next) + 1;
+    const error = validateLevel(level, config);
+    if (error) throw new AgentrackError(ErrorCodes.HIERARCHY_CONSTRAINT.result, `Issue '${id}': ${error}`, ErrorCodes.HIERARCHY_CONSTRAINT.exitCode);
+    levels.set(id, level);
+    return level;
+  };
+  for (const entry of entries) visit(entry.id);
+  return levels;
 }
+
+const TRACKER_PUBLIC_OPERATIONS = new Set<PropertyKey>([
+  "roadmapsCreate", "roadmapsView", "roadmapsList", "roadmapsUpdate", "roadmapsDelete",
+  "milestonesCreate", "milestonesView", "milestonesList", "milestonesUpdate", "milestonesDelete", "milestonesRemainingWork",
+  "sessionReferencesAdd", "sessionReferencesList", "sessionReferencesRemove",
+  "init", "configurationView", "configurationUpdate", "create", "list", "view", "update",
+  "eventsList", "eventsAdd", "history", "issueDelete", "commentsAdd", "commentsUpdate", "commentsDelete", "commentsList",
+  "blockagesAdd", "blockagesResolve", "blockagesDelete", "blockagesList",
+  "usersRegister", "usersList", "usersRevoke", "usersRegenerate",
+  "mentionsList", "mentionsView", "mentionsRead", "mentionsUnread", "mentionsRebuild",
+]);
 
 /**
  * Tracker — the main programmatic API for agentrack.
@@ -202,11 +202,13 @@ async function cascadeClose(
  *
  * const tracker = new Tracker("/path/to/project");
  * await tracker.init();
- * const { id } = await tracker.create({ title: "My first issue" });
+ * const created = await tracker.create({ title: "My first issue" });
+ * if ("id" in created) console.log("Created", created.id);
  * ```
  */
 export class Tracker {
   private cwd: string;
+  private readonly sessionReferences = new SessionReferencesService();
 
   /**
    * Create a new Tracker instance.
@@ -215,6 +217,65 @@ export class Tracker {
    */
   constructor(cwd?: string) {
     this.cwd = cwd ?? process.cwd();
+    // One outer boundary covers every public operation, including argument
+    // evaluation and legacy methods that throw before entering a transaction.
+    // Constructors remain I/O-free; each call is translated independently.
+    return new Proxy(this, {
+      get: (target, property, receiver) => {
+        const member = Reflect.get(target, property, receiver) as unknown;
+        if (!TRACKER_PUBLIC_OPERATIONS.has(property) || typeof member !== "function") return member;
+        return (...args: unknown[]) => withPublicErrorsAsync(() => Reflect.apply(member, target, args));
+      },
+    });
+  }
+
+  private trackerDirectory(): string {
+    const trackerDir = resolveTrackerDir(this.cwd);
+    if (!trackerDir) throw new AgentrackError(ErrorCodes.NOT_INITIALIZED.result, "Tracker is not initialized.", ErrorCodes.NOT_INITIALIZED.exitCode);
+    return trackerDir;
+  }
+
+  roadmapsCreate(input: { title: string; token?: string }): Promise<RoadmapRecord | AgentrackError> {
+    return roadmapsService.createRoadmap(this.trackerDirectory(), input);
+  }
+  roadmapsView(id: string, token?: string): Promise<RoadmapRecord | AgentrackError> {
+    return roadmapsService.viewRoadmap(this.trackerDirectory(), id, token);
+  }
+  roadmapsList(token?: string): Promise<RoadmapRecord[] | AgentrackError> {
+    return roadmapsService.listRoadmaps(this.trackerDirectory(), token);
+  }
+  roadmapsUpdate(id: string, input: { title: string; token?: string }): Promise<RoadmapRecord | AgentrackError> {
+    return roadmapsService.updateRoadmap(this.trackerDirectory(), id, input);
+  }
+  roadmapsDelete(id: string, token?: string): Promise<void | AgentrackError> {
+    return roadmapsService.deleteRoadmap(this.trackerDirectory(), id, token);
+  }
+  milestonesCreate(input: MilestoneCreateInput): Promise<MilestoneRecord | AgentrackError> {
+    return roadmapsService.createMilestone(this.trackerDirectory(), input);
+  }
+  milestonesView(id: string, token?: string): Promise<MilestoneRecord | AgentrackError> {
+    return roadmapsService.viewMilestone(this.trackerDirectory(), id, token);
+  }
+  milestonesList(filter: { roadmapId?: string; token?: string } = {}): Promise<MilestoneRecord[] | AgentrackError> {
+    return roadmapsService.listMilestones(this.trackerDirectory(), filter);
+  }
+  milestonesUpdate(id: string, changes: MilestoneUpdateInput): Promise<MilestoneRecord | AgentrackError> {
+    return roadmapsService.updateMilestone(this.trackerDirectory(), id, changes);
+  }
+  milestonesDelete(id: string, token?: string): Promise<void | AgentrackError> {
+    return roadmapsService.deleteMilestone(this.trackerDirectory(), id, token);
+  }
+  milestonesRemainingWork(id: string, token?: string): Promise<RemainingWorkResult | AgentrackError> {
+    return roadmapsService.remainingWork(this.trackerDirectory(), id, token);
+  }
+  sessionReferencesAdd(id: IssueId, input: SessionReferenceInput): Promise<SessionReference | AgentrackError> {
+    return this.sessionReferences.add(this.trackerDirectory(), id, input);
+  }
+  sessionReferencesList(id: IssueId): Promise<SessionReference[] | AgentrackError> {
+    return this.sessionReferences.list(this.trackerDirectory(), id);
+  }
+  sessionReferencesRemove(id: IssueId, referenceId: string, author?: string): Promise<void | AgentrackError> {
+    return this.sessionReferences.remove(this.trackerDirectory(), id, referenceId, author);
   }
 
   /**
@@ -227,33 +288,66 @@ export class Tracker {
    * When `dirName` is not provided, resolves the directory from the pointer
    * file (`.agentrack.json`) or falls back to `.agentrack/`.
    *
+   * Initialization stages the complete directory and atomically renames it into
+   * place while holding the same canonical local lock used by tracker operations.
+   * Cooperating initializers cannot race; a non-cooperating external process can
+   * still race the existence check and POSIX rename (which may replace an empty
+   * directory), so this is not an absolute no-overwrite guarantee.
+   *
    * @param dirName - Optional directory name override (e.g. ".testing")
-   * @returns `{ result: "OK", path }` on success, or `{ result: "ALREADY_INITIALIZED", path }` if already exists
+   * @returns `{ result: "OK", path }` on success
+   * @remarks Returns an AgentrackError INVALID_STATE if the destination already exists
    *
    * @example
    * ```typescript
    * const result = await tracker.init();
-   * if (result.result === "OK") console.log("Created at", result.path);
+   * if ("path" in result) console.log("Created at", result.path);
    * ```
    */
-  async init(dirName?: string): Promise<InitResult> {
+  async init(dirName?: string): Promise<Extract<InitResult, { result: "OK" }> | AgentrackError> {
     const dir = dirName ?? resolveWorktreeOptions(this.cwd).dir;
-    const trackerDir = join(this.cwd, dir);
-
-    if (existsSync(trackerDir)) {
-      return { result: "ALREADY_INITIALIZED", path: resolve(trackerDir) };
+    const trackerDir = resolve(join(this.cwd, dir));
+    const result = await initializePlainTracker(trackerDir);
+    if (result.result !== "created") {
+      throw new AgentrackError(
+        ErrorCodes.INVALID_STATE.result,
+        "Cannot initialize tracker: destination already exists.",
+        ErrorCodes.INVALID_STATE.exitCode,
+      );
     }
+    return { result: "OK", path: trackerDir };
+  }
 
-    mkdirSync(trackerDir, { recursive: true });
-    mkdirSync(join(trackerDir, "issues"), { recursive: true });
+  /** Read the current tracker configuration. */
+  async configurationView(): Promise<ConfigurationViewResult> {
+    const trackerDir = resolveTrackerDir(this.cwd);
+    if (!trackerDir) return new AgentrackError(ErrorCodes.NOT_INITIALIZED.result, "Tracker is not initialized.", ErrorCodes.NOT_INITIALIZED.exitCode);
+    return runTrackerOperation(trackerDir, "configuration-view", async (context) => {
+      const config = await readJSON<ConfigFile>(join(context.trackerPath, "config.json"));
+      const errors = validateLevelConfiguration(config);
+      if (errors.length) return new AgentrackError(ErrorCodes.INVALID_STATE.result, errors.join("; "), ErrorCodes.INVALID_STATE.exitCode);
+      return config;
+    });
+  }
 
-    await atomicWriteJSON(join(trackerDir, "config.json"), DEFAULT_CONFIG);
-    await atomicWriteJSON(join(trackerDir, "index.json"), DEFAULT_INDEX);
-    await atomicWriteJSON(join(trackerDir, "dependencies.json"), DEFAULT_DEPENDENCIES);
-    await atomicWriteJSON(join(trackerDir, "users.json"), DEFAULT_USERS);
-    await atomicWriteJSON(join(trackerDir, "mentions.json"), {});
-
-    return { result: "OK", path: resolve(trackerDir) };
+  /** Replace the level/status configuration only when every existing issue remains valid. */
+  async configurationUpdate(changes: Pick<ConfigFile, "nestingLevels" | "levelStatuses">): Promise<ConfigurationUpdateResult> {
+    const trackerDir = resolveTrackerDir(this.cwd);
+    if (!trackerDir) return new AgentrackError(ErrorCodes.NOT_INITIALIZED.result, "Tracker is not initialized.", ErrorCodes.NOT_INITIALIZED.exitCode);
+    return runTrackerOperation(trackerDir, "configuration-update", async (context) => {
+      const path = join(context.trackerPath, "config.json");
+      const current = await readJSON<ConfigFile>(path);
+      const next: ConfigFile = { ...current, ...changes };
+      const index = await readIndex(context.trackerPath);
+      const levels = await readIssueLevels(context.trackerPath, index, current);
+      const records = [...index.open, ...index.closed].map((entry) => ({ level: levels.get(entry.id)!, status: entry.status }));
+      const errors = validateConfigurationCompatibility(next, records, current);
+      if (errors.length) return new AgentrackError(ErrorCodes.INVALID_PARAMS.result, errors.join("; "), ErrorCodes.INVALID_PARAMS.exitCode);
+      const reclassified = reclassifyIndex(index, (entry) => getStatusCategory(levels.get(entry.id)!, entry.status, next) === "closed");
+      await atomicWriteJSON(path, next);
+      await writeIndex(context.trackerPath, reclassified);
+      return { result: "OK" };
+    });
   }
 
   /**
@@ -273,17 +367,18 @@ export class Tracker {
    * @param params.parentId - Optional parent issue ID for hierarchy
    * @param params.author - Override author (resolved by auth layer if not provided)
    * @returns `{ id }` on success, or a AgentrackError on auth failure
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} NOT_FOUND if parentId doesn't exist in index
-   * @throws {AgentrackError} HIERARCHY_CONSTRAINT if parent is closed
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError NOT_FOUND if parentId doesn't exist in index
+   * Parent status does not restrict issue creation.
    *
    * @example
    * ```typescript
-   * const { id } = await tracker.create({
+   * const result = await tracker.create({
    *   title: "Bug fix",
    *   priority: 1,
    *   tags: ["bug", "urgent"],
    * });
+   * if ("id" in result) console.log("Created", result.id);
    * ```
    */
   async create(params: CreateParams): Promise<CreateResult> {
@@ -296,89 +391,92 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: true });
-    if (authResult instanceof AgentrackError) return authResult;
-    const author = params.author ?? authResult.author;
+    return runTrackerOperation(trackerDir, "create", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const id = generateId();
-    const issuePath = params.path ?? `issues/${id}.json`;
-    const now = new Date().toISOString();
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: true });
+      if (authResult instanceof AgentrackError) return authResult;
+      const author = params.author ?? authResult.author;
 
-    const title = params.title;
-    const description = params.description ?? "";
-    const status: IssueStatus = params.status ?? "idea";
-    const priority = params.priority ?? 3;
-    const assignee = params.assignee ?? null;
-    const parentId = params.parentId ?? null;
-    const tags = params.tags ?? [];
+      const id = generateId();
+      const issuePath = params.path ?? `issues/${id}.json`;
+      const now = new Date().toISOString();
 
-    // Read index early for parent validation
-    const index = await readIndex(trackerDir);
-
-    // Validate parent exists and is not closed
-    if (parentId) {
-      const parentEntry = findEntry(index, parentId);
-      if (!parentEntry) {
-        throw new AgentrackError(
-          ErrorCodes.NOT_FOUND.result,
-          `Parent issue \`${parentId}\` not found in index.`,
-          ErrorCodes.NOT_FOUND.exitCode,
-        );
+      const title = params.title;
+      const description = params.description ?? "";
+      const index = await readIndex(trackerDir);
+      const levels = await readIssueLevels(trackerDir, index, config);
+      const parentId = params.parentId ?? null;
+      let level = 0;
+      if (parentId !== null) {
+        if (!findEntry(index, parentId)) {
+          throw new AgentrackError(ErrorCodes.NOT_FOUND.result, `Parent issue \`${parentId}\` not found in index.`, ErrorCodes.NOT_FOUND.exitCode);
+        }
+        level = levels.get(parentId)! + 1;
       }
-      const validationError = validateNewChild(parentEntry);
-      if (validationError) {
-        throw new AgentrackError(
-          ErrorCodes.HIERARCHY_CONSTRAINT.result,
-          validationError,
-          ErrorCodes.HIERARCHY_CONSTRAINT.exitCode,
-        );
+      if (params.level !== undefined && params.level !== level) {
+        throw new AgentrackError(ErrorCodes.HIERARCHY_CONSTRAINT.result, `Requested level ${params.level} conflicts with parent-derived level ${level}.`, ErrorCodes.HIERARCHY_CONSTRAINT.exitCode);
       }
-    }
+      const levelError = validateLevel(level, config);
+      if (levelError) throw new AgentrackError(ErrorCodes.HIERARCHY_CONSTRAINT.result, levelError, ErrorCodes.HIERARCHY_CONSTRAINT.exitCode);
+      const statuses = getLevelStatuses(level, config);
+      const status: IssueStatus = params.status ?? statuses.pending[0]!;
+      if (!isValidStatus(level, status, config)) {
+        throw new AgentrackError(ErrorCodes.INVALID_PARAMS.result, `Status '${status}' is not configured for level ${level}.`, ErrorCodes.INVALID_PARAMS.exitCode);
+      }
+      if (!existsSync(join(trackerDir, ".agentrack-format.json"))) {
+        throw new AgentrackError(ErrorCodes.INVALID_STATE.result, "Tracker format 0 must be explicitly migrated before creating level-assigned issues.", ErrorCodes.INVALID_STATE.exitCode);
+      }
+      const priority = params.priority ?? 3;
+      const assignee = params.assignee ?? null;
+      const tags = params.tags ?? [];
 
-    // Build update content with only non-default values
-    const updateContent: Partial<
-      Pick<
-        IssueProperties,
-        "title" | "description" | "status" | "assignee" | "tags" | "priority" | "parentId"
-      >
-    > & { title: string } = { title };
-    if (description) updateContent.description = description;
-    if (status !== "idea") updateContent.status = status;
-    if (priority !== 3) updateContent.priority = priority;
-    if (assignee !== null) updateContent.assignee = assignee;
-    if (parentId !== null) updateContent.parentId = parentId;
-    if (tags.length > 0) updateContent.tags = tags;
+      // Build update content with only non-default values
+      const updateContent: Partial<
+        Pick<
+          IssueProperties,
+          "title" | "description" | "status" | "assignee" | "tags" | "priority" | "parentId"
+        >
+      > & { title: string } = { title };
+      if (description) updateContent.description = description;
+      if (status !== "idea") updateContent.status = status;
+      if (priority !== 3) updateContent.priority = priority;
+      if (assignee !== null) updateContent.assignee = assignee;
+      if (parentId !== null) updateContent.parentId = parentId;
+      if (tags.length > 0) updateContent.tags = tags;
 
-    // Create issue file with two events: creation + update
-    const creationEvent = { type: "creation" as const, timestamp: now, author };
-    const updateEvent = {
-      type: "update" as const,
-      timestamp: now,
-      author,
-      content: updateContent,
-    };
+      // Create issue file with two events: creation + update
+      const creationEvent = { type: "creation" as const, timestamp: now, author };
+      const levelEvent: Event = { type: "level-assigned", timestamp: now, author, content: { level } };
+      const updateEvent = {
+        type: "update" as const,
+        timestamp: now,
+        author,
+        content: updateContent,
+      };
 
-    const issueFilePath = join(trackerDir, issuePath);
-    await atomicWriteJSON(issueFilePath, [creationEvent, updateEvent]);
+      const issueFilePath = join(trackerDir, issuePath);
+      await atomicWriteJSON(issueFilePath, [creationEvent, levelEvent, updateEvent]);
 
-    // Build index entry and insert into index
-    const entry: IndexEntry = {
-      id,
-      title,
-      path: issuePath,
-      status,
-      assignee,
-      parentId,
-      tags,
-      priority,
-    };
+      // Build index entry and insert into index
+      const entry: IndexEntry = {
+        id,
+        title,
+        path: issuePath,
+        status,
+        assignee,
+        parentId,
+        tags,
+        priority,
+      };
 
-    const updatedIndex = insertEntry(index, entry);
-    await writeIndex(trackerDir, updatedIndex);
+      const updatedIndex = insertEntry(index, entry, getStatusCategory(level, status, config) === "closed");
+      await writeIndex(trackerDir, updatedIndex);
 
-    return { id };
+      return { id };
+    });
   }
 
   /**
@@ -393,8 +491,8 @@ export class Tracker {
    * @param params.tags - AND filter — issue must have ALL specified tags
    * @param params.parentId - Filter by parent ID; null = top-level issues only
    * @returns Array of index entries matching the filters
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} TOKEN_REQUIRED if auth mode is strict and no token provided
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError TOKEN_REQUIRED if auth mode is strict and no token provided
    *
    * @example
    * ```typescript
@@ -415,67 +513,58 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: false });
-    if (authResult instanceof AgentrackError) {
-      throw authResult;
-    }
+    return runTrackerOperation(trackerDir, "list", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const index = await readIndex(trackerDir);
-
-    // Determine source arrays based on params.status
-    let entries: IndexEntry[];
-    if (params?.status === "closed") {
-      entries = index.closed;
-    } else if (params?.status === "open") {
-      entries = index.open;
-    } else if (params?.status) {
-      entries = index.open;
-    } else {
-      entries = [...index.open, ...index.closed];
-    }
-
-    // Filter in memory
-    let filtered = entries;
-
-    if (params?.status && params.status !== "open" && params.status !== "closed") {
-      filtered = filtered.filter((e) => e.status === params.status);
-    }
-
-    if (params?.assignee) {
-      filtered = filtered.filter((e) => e.assignee === params.assignee);
-    }
-
-    if (params?.tags && params.tags.length > 0) {
-      filtered = filtered.filter((e) => params.tags?.every((tag) => e.tags.includes(tag)));
-    }
-
-    if (params?.parentId !== undefined) {
-      if (params.parentId === null) {
-        filtered = filtered.filter((e) => e.parentId === null);
-      } else {
-        filtered = filtered.filter((e) => e.parentId === params.parentId);
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: false });
+      if (authResult instanceof AgentrackError) {
+        throw authResult;
       }
-    }
 
-    // Read dependencies once for impact score
-    let deps: DependenciesFile | null = null;
+      const index = await readIndex(trackerDir);
+      const levels = await readIssueLevels(trackerDir, index, config);
 
-    // Sort: priority ASC → impact DESC → id ASC
-    filtered.sort((a, b) => {
-      if (a.priority !== b.priority) return a.priority - b.priority;
-      // Lazy-load deps only once for sorting
-      if (!deps) {
-        deps = readDependenciesSync(trackerDir);
+      // Status names and category names are separate filters; "closed" is never overloaded.
+      let filtered = [...index.open, ...index.closed].filter((entry) => {
+        const level = levels.get(entry.id);
+        return level !== undefined && matchesStatusFilter(level, entry.status, params ?? {}, config);
+      });
+
+      if (params?.assignee) {
+        filtered = filtered.filter((e) => e.assignee === params.assignee);
       }
-      const impactA = getImpactScore(deps, a.id);
-      const impactB = getImpactScore(deps, b.id);
-      if (impactA !== impactB) return impactB - impactA;
-      return a.id.localeCompare(b.id);
+
+      if (params?.tags && params.tags.length > 0) {
+        filtered = filtered.filter((e) => params.tags?.every((tag) => e.tags.includes(tag)));
+      }
+
+      if (params?.parentId !== undefined) {
+        if (params.parentId === null) {
+          filtered = filtered.filter((e) => e.parentId === null);
+        } else {
+          filtered = filtered.filter((e) => e.parentId === params.parentId);
+        }
+      }
+
+      // Read dependencies once for impact score
+      let deps: DependenciesFile | null = null;
+
+      // Sort: priority ASC → impact DESC → id ASC
+      if (new Set(filtered.map((entry) => entry.priority)).size < filtered.length) {
+        deps = await readDependencies(trackerDir);
+      }
+      filtered.sort((a, b) => {
+        if (a.priority !== b.priority) return a.priority - b.priority;
+        const impactA = getImpactScore(deps!, a.id);
+        const impactB = getImpactScore(deps!, b.id);
+        if (impactA !== impactB) return impactB - impactA;
+        return a.id.localeCompare(b.id);
+      });
+
+      return filtered;
     });
-
-    return filtered;
   }
 
   /**
@@ -486,9 +575,9 @@ export class Tracker {
    *
    * @param id - The issue ID to look up
    * @returns The full computed issue state, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} NOT_FOUND if issue ID is not in the index
-   * @throws {AgentrackError} ISSUE_MISSING if index entry exists but file is missing
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError NOT_FOUND if issue ID is not in the index
+   * @remarks Returns an AgentrackError ISSUE_MISSING if index entry exists but file is missing
    *
    * @example
    * ```typescript
@@ -506,126 +595,50 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: false });
-    if (authResult instanceof AgentrackError) {
-      throw authResult;
-    }
+    return runTrackerOperation(trackerDir, "view", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const index = await readIndex(trackerDir);
-    const entry = findEntry(index, id);
-    if (!entry) {
-      throw new AgentrackError(
-        ErrorCodes.NOT_FOUND.result,
-        `Issue \`${id}\` not found in index.`,
-        ErrorCodes.NOT_FOUND.exitCode,
-      );
-    }
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: false });
+      if (authResult instanceof AgentrackError) {
+        throw authResult;
+      }
 
-    const issueFilePath = join(trackerDir, entry.path);
-    if (!existsSync(issueFilePath)) {
-      throw new AgentrackError(
-        ErrorCodes.ISSUE_MISSING.result,
-        `Issue file for \`${id}\` is missing.`,
-        ErrorCodes.ISSUE_MISSING.exitCode,
-      );
-    }
+      const index = await readIndex(trackerDir);
+      const entry = findEntry(index, id);
+      if (!entry) {
+        throw new AgentrackError(
+          ErrorCodes.NOT_FOUND.result,
+          `Issue \`${id}\` not found in index.`,
+          ErrorCodes.NOT_FOUND.exitCode,
+        );
+      }
 
-    const events = await replayEvents(issueFilePath);
-    return computeState(events, id);
-  }
+      const issueFilePath = join(trackerDir, entry.path);
+      if (!existsSync(issueFilePath)) {
+        throw new AgentrackError(
+          ErrorCodes.ISSUE_MISSING.result,
+          `Issue file for \`${id}\` is missing.`,
+          ErrorCodes.ISSUE_MISSING.exitCode,
+        );
+      }
 
-  /**
-   * Get the recommended next issue to work on for a given user.
-   *
-   * Filters open issues by assignee and active status, excludes blocked issues,
-   * then sorts by priority ASC → impact DESC → id ASC and returns the top issue.
-   *
-   * @param assignee - The assignee name to filter by (case-sensitive)
-   * @returns The recommended ComputedIssue, or `{ result: "NO_ISSUES_AVAILABLE" }`
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} TOKEN_REQUIRED if auth mode is strict and no token provided
-   *
-   * @example
-   * ```typescript
-   * const result = await tracker.next("alice");
-   * if ("title" in result) console.log("Work on:", result.title);
-   * else console.log("No issues available:", result.message);
-   * ```
-   */
-  async next(assignee: string): Promise<NextResult> {
-    const trackerDir = resolveTrackerDir(this.cwd);
-    if (!trackerDir) {
-      throw new AgentrackError(
-        ErrorCodes.NOT_INITIALIZED.result,
-        "No .agentrack/ directory found. Run `agt init` first.",
-        ErrorCodes.NOT_INITIALIZED.exitCode,
-      );
-    }
-
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: false });
-    if (authResult instanceof AgentrackError) {
-      throw authResult;
-    }
-
-    const index = await readIndex(trackerDir);
-
-    // Filter to open issues assigned to this user that are todo (ready to start)
-    let candidates = index.open.filter(
-      (e) => e.assignee === assignee && e.status === "todo",
-    );
-
-    // Read dependencies for blockage filtering and impact scoring
-    const deps = readDependenciesSync(trackerDir);
-
-    // Filter out issues with any active blockages
-    candidates = candidates.filter((e) => {
-      const blockedBy = deps.blockedBy[e.id] ?? [];
-      return !blockedBy.some((b) => b.status === "active");
+      const events = await replayEvents(issueFilePath);
+      const state = computeState(events, id);
+      const levels = await readIssueLevels(trackerDir, index, config);
+      const level = levels.get(id);
+      if (level !== undefined) state.level = level;
+      return state;
     });
-
-    // If no candidates remain, return no issues available
-    if (candidates.length === 0) {
-      return {
-        result: "NO_ISSUES_AVAILABLE",
-        message: `No todo issues found for user '${assignee}'.`,
-      };
-    }
-
-    // Sort: priority ASC → impact DESC → id ASC
-    candidates.sort((a, b) => {
-      if (a.priority !== b.priority) return a.priority - b.priority;
-      const impactA = getImpactScore(deps, a.id);
-      const impactB = getImpactScore(deps, b.id);
-      if (impactA !== impactB) return impactB - impactA;
-      return a.id.localeCompare(b.id);
-    });
-
-    // Take top issue, replay events, return computed state
-    const topEntry = candidates[0]!;
-    const issueFilePath = join(trackerDir, topEntry.path);
-    if (!existsSync(issueFilePath)) {
-      throw new AgentrackError(
-        ErrorCodes.ISSUE_MISSING.result,
-        `Issue file for \`${topEntry.id}\` is missing.`,
-        ErrorCodes.ISSUE_MISSING.exitCode,
-      );
-    }
-
-    const events = await replayEvents(issueFilePath);
-    return computeState(events, topEntry.id);
   }
 
   /**
    * Update an existing issue.
    *
    * Appends an update event to the issue file, recomputes state, and updates the index.
-   * Handles hierarchy side effects: downward cascade (auto-close done children when parent
-   * closes), upward promotion (promote parent when child advances past it), and reparenting
-   * validation. Also auto-resolves active blockages when the issue transitions to done/closed.
+   * Updates only the requested issue. Reparenting updates the hierarchy index, but status
+   * changes do not promote ancestors, cascade to children, or resolve dependencies.
    *
    * @param id - The issue ID to update
    * @param params - Update parameters (at least one field required besides author)
@@ -638,11 +651,11 @@ export class Tracker {
    * @param params.parentId - New parent ID, or null to detach
    * @param params.author - Override author (resolved by auth layer if not provided)
    * @returns `{ result: "OK" }` on success, or a AgentrackError on auth failure
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} INVALID_PARAMS if no fields provided besides author
-   * @throws {AgentrackError} NOT_FOUND if issue ID is not in the index
-   * @throws {AgentrackError} ISSUE_MISSING if index entry exists but file is missing
-   * @throws {AgentrackError} HIERARCHY_CONSTRAINT if status change violates parent/child rules
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError INVALID_PARAMS if no fields provided besides author
+   * @remarks Returns an AgentrackError NOT_FOUND if issue ID is not in the index
+   * @remarks Returns an AgentrackError ISSUE_MISSING if index entry exists but file is missing
+   * @remarks Returns an AgentrackError HIERARCHY_CONSTRAINT if hierarchy constraints are violated
    *
    * @example
    * ```typescript
@@ -659,237 +672,157 @@ export class Tracker {
       );
     }
 
-    // Validate at least one field provided (besides author)
-    const hasField =
-      params.title !== undefined ||
-      params.description !== undefined ||
-      params.status !== undefined ||
-      params.assignee !== undefined ||
-      params.tags !== undefined ||
-      params.priority !== undefined ||
-      params.parentId !== undefined;
+    return runTrackerOperation(trackerDir, "update", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    if (!hasField) {
-      throw new AgentrackError(
-        ErrorCodes.INVALID_PARAMS.result,
-        "At least one field must be provided for update.",
-        ErrorCodes.INVALID_PARAMS.exitCode,
-      );
-    }
+      // Validate at least one field provided (besides author)
+      const hasField =
+        params.title !== undefined ||
+        params.description !== undefined ||
+        params.status !== undefined ||
+        params.assignee !== undefined ||
+        params.tags !== undefined ||
+        params.priority !== undefined ||
+        params.parentId !== undefined;
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: true });
-    if (authResult instanceof AgentrackError) return authResult;
-    const author = params.author ?? authResult.author;
+      if (!hasField) {
+        throw new AgentrackError(
+          ErrorCodes.INVALID_PARAMS.result,
+          "At least one field must be provided for update.",
+          ErrorCodes.INVALID_PARAMS.exitCode,
+        );
+      }
 
-    const index = await readIndex(trackerDir);
-    const entry = findEntry(index, id);
-    if (!entry) {
-      throw new AgentrackError(
-        ErrorCodes.NOT_FOUND.result,
-        `Issue \`${id}\` not found in index.`,
-        ErrorCodes.NOT_FOUND.exitCode,
-      );
-    }
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: true });
+      if (authResult instanceof AgentrackError) return authResult;
+      const author = params.author ?? authResult.author;
 
-    const issueFilePath = join(trackerDir, entry.path);
-    if (!existsSync(issueFilePath)) {
-      throw new AgentrackError(
-        ErrorCodes.ISSUE_MISSING.result,
-        `Issue file for \`${id}\` is missing.`,
-        ErrorCodes.ISSUE_MISSING.exitCode,
-      );
-    }
+      const index = await readIndex(trackerDir);
+      const entry = findEntry(index, id);
+      if (!entry) {
+        throw new AgentrackError(
+          ErrorCodes.NOT_FOUND.result,
+          `Issue \`${id}\` not found in index.`,
+          ErrorCodes.NOT_FOUND.exitCode,
+        );
+      }
 
-    // Save old values for hierarchy handling
-    const oldStatus = entry.status;
-    const oldParentId = entry.parentId;
+      const issueFilePath = join(trackerDir, entry.path);
+      if (!existsSync(issueFilePath)) {
+        throw new AgentrackError(
+          ErrorCodes.ISSUE_MISSING.result,
+          `Issue file for \`${id}\` is missing.`,
+          ErrorCodes.ISSUE_MISSING.exitCode,
+        );
+      }
 
-    // ── Hierarchy validation (before any state changes) ────────────
+      // Resolve this issue's level and validate status/reparent constraints under the lock.
+      const levels = await readIssueLevels(trackerDir, index, config);
+      const currentLevel = levels.get(id)!;
+      if (params.status !== undefined && !isValidStatus(currentLevel, params.status, config)) {
+        throw new AgentrackError(ErrorCodes.INVALID_PARAMS.result, `Status '${params.status}' is not configured for level ${currentLevel}.`, ErrorCodes.INVALID_PARAMS.exitCode);
+      }
+      const oldParentId = entry.parentId;
 
-    // Validate downward constraints for status change
-    if (params.status !== undefined && params.status !== oldStatus) {
-      if (params.status === "done" || params.status === "closed") {
-        const childIds = getChildren(index, id);
-        const childEntries = childIds
-          .map((cid) => findEntry(index, cid))
-          .filter((e): e is IndexEntry => e !== null);
-        const validationError = validateParentStatusChange(index, childEntries, params.status);
-        if (validationError) {
-          throw new AgentrackError(
-            ErrorCodes.HIERARCHY_CONSTRAINT.result,
-            validationError,
-            ErrorCodes.HIERARCHY_CONSTRAINT.exitCode,
-          );
+      // Validate structural reparenting constraints while preserving stored depth.
+      if (params.parentId !== undefined && params.parentId !== oldParentId) {
+        if (params.parentId !== null) {
+          const newParentEntry = findEntry(index, params.parentId);
+          if (!newParentEntry) {
+            throw new AgentrackError(
+              ErrorCodes.NOT_FOUND.result,
+              `Parent issue \`${params.parentId}\` not found in index.`,
+              ErrorCodes.NOT_FOUND.exitCode,
+            );
+          }
+          if (currentLevel === 0 || levels.get(params.parentId) !== currentLevel - 1) {
+            throw new AgentrackError(ErrorCodes.HIERARCHY_CONSTRAINT.result, `Reparenting issue '${id}' must preserve level ${currentLevel}; its parent must be at level ${currentLevel - 1}.`, ErrorCodes.HIERARCHY_CONSTRAINT.exitCode);
+          }
+          const descendantIds = new Set<IssueId>();
+          const visitDescendants = (parentId: IssueId): void => {
+            for (const childId of getChildren(index, parentId)) {
+              if (!descendantIds.has(childId)) {
+                descendantIds.add(childId);
+                visitDescendants(childId);
+              }
+            }
+          };
+          visitDescendants(id);
+          if (params.parentId === id || descendantIds.has(params.parentId)) {
+            throw new AgentrackError(
+              ErrorCodes.HIERARCHY_CONSTRAINT.result,
+              `Cannot reparent issue \`${id}\` under itself or one of its descendants (\`${params.parentId}\`).`,
+              ErrorCodes.HIERARCHY_CONSTRAINT.exitCode,
+            );
+          }
+        } else if (currentLevel !== 0) {
+          throw new AgentrackError(ErrorCodes.HIERARCHY_CONSTRAINT.result, `Issue '${id}' at level ${currentLevel} cannot be detached without changing depth.`, ErrorCodes.HIERARCHY_CONSTRAINT.exitCode);
         }
       }
-    }
 
-    // Validate reparenting constraints
-    if (params.parentId !== undefined && params.parentId !== oldParentId) {
-      if (params.parentId !== null) {
-        const newParentEntry = findEntry(index, params.parentId);
-        if (!newParentEntry) {
-          throw new AgentrackError(
-            ErrorCodes.NOT_FOUND.result,
-            `Parent issue \`${params.parentId}\` not found in index.`,
-            ErrorCodes.NOT_FOUND.exitCode,
-          );
+      // ── Build and append update event ──────────────────────────────
+
+      // Build update event content with only the provided fields
+      const content: Partial<
+        Pick<
+          IssueProperties,
+          "title" | "description" | "status" | "assignee" | "tags" | "priority" | "parentId"
+        >
+      > = {};
+      if (params.title !== undefined) content.title = params.title;
+      if (params.description !== undefined) content.description = params.description;
+      if (params.status !== undefined) content.status = params.status;
+      if (params.assignee !== undefined) content.assignee = params.assignee;
+      if (params.tags !== undefined) content.tags = params.tags;
+      if (params.priority !== undefined) content.priority = params.priority;
+      if (params.parentId !== undefined) content.parentId = params.parentId;
+
+      const now = new Date().toISOString();
+
+      const updateEvent = {
+        type: "update" as const,
+        timestamp: now,
+        author,
+        content,
+      };
+
+      // Append event to issue file
+      await appendEvent(issueFilePath, updateEvent);
+
+      // Recompute state from all events
+      const events = await replayEvents(issueFilePath);
+      const computed = computeState(events, id);
+
+      // Update index entry with new computed values
+      let updatedIndex = updateEntry(index, id, {
+        title: computed.title,
+        status: computed.status,
+        assignee: computed.assignee,
+        parentId: computed.parentId,
+        tags: computed.tags,
+        priority: computed.priority,
+      }, getStatusCategory(currentLevel, computed.status, config) === "closed");
+
+      // ── Hierarchy handling (after event append, before index write) ─
+
+      // Handle reparenting (childrenOf updates)
+      if (params.parentId !== undefined && params.parentId !== oldParentId) {
+        // Detach from old parent
+        if (oldParentId !== null) {
+          updatedIndex = removeChild(updatedIndex, oldParentId, id);
         }
-        const validationError = validateNewChild(newParentEntry);
-        if (validationError) {
-          throw new AgentrackError(
-            ErrorCodes.HIERARCHY_CONSTRAINT.result,
-            validationError,
-            ErrorCodes.HIERARCHY_CONSTRAINT.exitCode,
-          );
+        // Attach to new parent; hierarchy changes do not mutate other issues.
+        if (params.parentId !== null) {
+          updatedIndex = addChild(updatedIndex, params.parentId, id);
         }
       }
-    }
 
-    // ── Build and append update event ──────────────────────────────
+      await writeIndex(trackerDir, updatedIndex);
 
-    // Build update event content with only the provided fields
-    const content: Partial<
-      Pick<
-        IssueProperties,
-        "title" | "description" | "status" | "assignee" | "tags" | "priority" | "parentId"
-      >
-    > = {};
-    if (params.title !== undefined) content.title = params.title;
-    if (params.description !== undefined) content.description = params.description;
-    if (params.status !== undefined) content.status = params.status;
-    if (params.assignee !== undefined) content.assignee = params.assignee;
-    if (params.tags !== undefined) content.tags = params.tags;
-    if (params.priority !== undefined) content.priority = params.priority;
-    if (params.parentId !== undefined) content.parentId = params.parentId;
-
-    const now = new Date().toISOString();
-
-    const updateEvent = {
-      type: "update" as const,
-      timestamp: now,
-      author,
-      content,
-    };
-
-    // Append event to issue file
-    await appendEvent(issueFilePath, updateEvent);
-
-    // Recompute state from all events
-    const events = await replayEvents(issueFilePath);
-    const computed = computeState(events, id);
-
-    // Update index entry with new computed values
-    let updatedIndex = updateEntry(index, id, {
-      title: computed.title,
-      status: computed.status,
-      assignee: computed.assignee,
-      parentId: computed.parentId,
-      tags: computed.tags,
-      priority: computed.priority,
+      return { result: "OK" };
     });
-
-    // ── Hierarchy handling (after event append, before index write) ─
-
-    // 1. Handle reparenting (childrenOf updates)
-    if (params.parentId !== undefined && params.parentId !== oldParentId) {
-      // Detach from old parent
-      if (oldParentId !== null) {
-        updatedIndex = removeChild(updatedIndex, oldParentId, id);
-      }
-      // Attach to new parent
-      if (params.parentId !== null) {
-        updatedIndex = addChild(updatedIndex, params.parentId, id);
-
-        // Upward promotion for reparenting: if child's status is past new parent's status
-        const newParentEntry = findEntry(updatedIndex, params.parentId);
-        if (newParentEntry && isStatusAfter(computed.status, newParentEntry.status)) {
-          const promotions = computeUpwardPromotions(
-            updatedIndex,
-            newParentEntry,
-            computed.status,
-            (iid) => findEntry(updatedIndex, iid),
-          );
-          for (const promo of promotions) {
-            const promoEntry = findEntry(updatedIndex, promo.issueId);
-            if (promoEntry && isUpdateEvent(promo.event) && promo.event.content.status) {
-              await appendEvent(join(trackerDir, promoEntry.path), promo.event);
-              updatedIndex = updateEntry(updatedIndex, promo.issueId, {
-                status: promo.event.content.status,
-              });
-            }
-          }
-        }
-      }
-    }
-
-    // 2. Handle status change
-    if (params.status !== undefined && params.status !== oldStatus) {
-      // Downward cascade: auto-close done children when parent closes
-      if (params.status === "closed") {
-        updatedIndex = await cascadeClose(updatedIndex, id, trackerDir);
-      }
-
-      // Upward promotion: promote parent if child advanced past it
-      const currentParentId = computed.parentId;
-      if (currentParentId) {
-        const parentEntry = findEntry(updatedIndex, currentParentId);
-        if (parentEntry && isStatusAfter(params.status, parentEntry.status)) {
-          const promotions = computeUpwardPromotions(
-            updatedIndex,
-            parentEntry,
-            params.status,
-            (iid) => findEntry(updatedIndex, iid),
-          );
-          for (const promo of promotions) {
-            const promoEntry = findEntry(updatedIndex, promo.issueId);
-            if (promoEntry && isUpdateEvent(promo.event) && promo.event.content.status) {
-              await appendEvent(join(trackerDir, promoEntry.path), promo.event);
-              updatedIndex = updateEntry(updatedIndex, promo.issueId, {
-                status: promo.event.content.status,
-              });
-            }
-          }
-        }
-      }
-    }
-
-    await writeIndex(trackerDir, updatedIndex);
-
-    // ── Auto-resolution: resolve active blockages when issue → done/closed ──
-    if (params.status !== undefined && params.status !== oldStatus) {
-      if (params.status === "done" || params.status === "closed") {
-        const deps = await readDependencies(trackerDir);
-        const activeBlocks = (deps.blocks[id] ?? []).filter((e) => e.status === "active");
-
-        if (activeBlocks.length > 0) {
-          let updatedDeps = deps;
-          for (const entry of activeBlocks) {
-            updatedDeps = resolveBlockage(updatedDeps, entry.blockedId, entry.blockerId);
-
-            const blockedEntry = findEntry(updatedIndex, entry.blockedId);
-            if (blockedEntry) {
-              const now = new Date().toISOString();
-              const resolveEvent: Event = {
-                type: "blockage-resolved",
-                timestamp: now,
-                author: "system",
-                content: {
-                  blockerId: id,
-                  reason: `Blocker issue ${id} transitioned to ${params.status}`,
-                },
-              };
-              await appendEvent(join(trackerDir, blockedEntry.path), resolveEvent);
-            }
-          }
-          await writeDependencies(trackerDir, updatedDeps);
-        }
-      }
-    }
-
-    return { result: "OK" };
   }
 
   /**
@@ -903,9 +836,9 @@ export class Tracker {
    * @param params - Optional parameters
    * @param params.type - Optional exact-match type filter
    * @returns Array of events, or an AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} NOT_FOUND if issue ID is not in the index
-   * @throws {AgentrackError} ISSUE_MISSING if index entry exists but file is missing
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError NOT_FOUND if issue ID is not in the index
+   * @remarks Returns an AgentrackError ISSUE_MISSING if index entry exists but file is missing
    *
    * @example
    * ```typescript
@@ -925,37 +858,41 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: false });
-    if (authResult instanceof AgentrackError) {
-      throw authResult;
-    }
+    return runTrackerOperation(trackerDir, "eventsList", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const index = await readIndex(trackerDir);
-    const entry = findEntry(index, id);
-    if (!entry) {
-      throw new AgentrackError(
-        ErrorCodes.NOT_FOUND.result,
-        `Issue \`${id}\` not found in index.`,
-        ErrorCodes.NOT_FOUND.exitCode,
-      );
-    }
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: false });
+      if (authResult instanceof AgentrackError) {
+        throw authResult;
+      }
 
-    const issueFilePath = join(trackerDir, entry.path);
-    if (!existsSync(issueFilePath)) {
-      throw new AgentrackError(
-        ErrorCodes.ISSUE_MISSING.result,
-        `Issue file for \`${id}\` is missing.`,
-        ErrorCodes.ISSUE_MISSING.exitCode,
-      );
-    }
+      const index = await readIndex(trackerDir);
+      const entry = findEntry(index, id);
+      if (!entry) {
+        throw new AgentrackError(
+          ErrorCodes.NOT_FOUND.result,
+          `Issue \`${id}\` not found in index.`,
+          ErrorCodes.NOT_FOUND.exitCode,
+        );
+      }
 
-    const events = await replayEvents(issueFilePath);
-    if (params.type !== undefined) {
-      return events.filter((event) => event.type === params.type);
-    }
-    return events;
+      const issueFilePath = join(trackerDir, entry.path);
+      if (!existsSync(issueFilePath)) {
+        throw new AgentrackError(
+          ErrorCodes.ISSUE_MISSING.result,
+          `Issue file for \`${id}\` is missing.`,
+          ErrorCodes.ISSUE_MISSING.exitCode,
+        );
+      }
+
+      const events = await replayEvents(issueFilePath);
+      if (params.type !== undefined) {
+        return events.filter((event) => event.type === params.type);
+      }
+      return events;
+    });
   }
 
   /**
@@ -973,9 +910,9 @@ export class Tracker {
    * @param params.content - Arbitrary JSON object payload
    * @param params.author - Override author (resolved by auth layer if not provided)
    * @returns `{ result: "OK" }` on success, or an AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} NOT_FOUND if issue ID is not in the index
-   * @throws {AgentrackError} ISSUE_MISSING if index entry exists but file is missing
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError NOT_FOUND if issue ID is not in the index
+   * @remarks Returns an AgentrackError ISSUE_MISSING if index entry exists but file is missing
    *
    * @example
    * ```typescript
@@ -995,70 +932,74 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: true });
-    if (authResult instanceof AgentrackError) return authResult;
-    const author = params.author ?? authResult.author;
+    return runTrackerOperation(trackerDir, "eventsAdd", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const index = await readIndex(trackerDir);
-    const entry = findEntry(index, id);
-    if (!entry) {
-      throw new AgentrackError(
-        ErrorCodes.NOT_FOUND.result,
-        `Issue \`${id}\` not found in index.`,
-        ErrorCodes.NOT_FOUND.exitCode,
-      );
-    }
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: true });
+      if (authResult instanceof AgentrackError) return authResult;
+      const author = params.author ?? authResult.author;
 
-    const issueFilePath = join(trackerDir, entry.path);
-    if (!existsSync(issueFilePath)) {
-      throw new AgentrackError(
-        ErrorCodes.ISSUE_MISSING.result,
-        `Issue file for \`${id}\` is missing.`,
-        ErrorCodes.ISSUE_MISSING.exitCode,
-      );
-    }
+      const index = await readIndex(trackerDir);
+      const entry = findEntry(index, id);
+      if (!entry) {
+        throw new AgentrackError(
+          ErrorCodes.NOT_FOUND.result,
+          `Issue \`${id}\` not found in index.`,
+          ErrorCodes.NOT_FOUND.exitCode,
+        );
+      }
 
-    // Validate type
-    if (typeof params.type !== "string" || params.type.trim().length === 0) {
-      return new AgentrackError(
-        ErrorCodes.INVALID_PARAMS.result,
-        "Event `type` must be a non-empty string.",
-        ErrorCodes.INVALID_PARAMS.exitCode,
-      );
-    }
-    if (isReservedEventType(params.type)) {
-      return new AgentrackError(
-        ErrorCodes.RESERVED_EVENT_TYPE.result,
-        `Event type \`${params.type}\` is reserved by agentrack. Choose a non-reserved, namespaced type (e.g. \`label.added\`).`,
-        ErrorCodes.RESERVED_EVENT_TYPE.exitCode,
-      );
-    }
+      const issueFilePath = join(trackerDir, entry.path);
+      if (!existsSync(issueFilePath)) {
+        throw new AgentrackError(
+          ErrorCodes.ISSUE_MISSING.result,
+          `Issue file for \`${id}\` is missing.`,
+          ErrorCodes.ISSUE_MISSING.exitCode,
+        );
+      }
 
-    // Validate content — must be a plain object (not null, not array)
-    if (
-      typeof params.content !== "object" ||
-      params.content === null ||
-      Array.isArray(params.content)
-    ) {
-      return new AgentrackError(
-        ErrorCodes.INVALID_PARAMS.result,
-        "Event `content` must be a plain JSON object.",
-        ErrorCodes.INVALID_PARAMS.exitCode,
-      );
-    }
+      // Validate type
+      if (typeof params.type !== "string" || params.type.trim().length === 0) {
+        return new AgentrackError(
+          ErrorCodes.INVALID_PARAMS.result,
+          "Event `type` must be a non-empty string.",
+          ErrorCodes.INVALID_PARAMS.exitCode,
+        );
+      }
+      if (isReservedEventType(params.type)) {
+        return new AgentrackError(
+          ErrorCodes.RESERVED_EVENT_TYPE.result,
+          `Event type \`${params.type}\` is reserved by agentrack. Choose a non-reserved, namespaced type (e.g. \`label.added\`).`,
+          ErrorCodes.RESERVED_EVENT_TYPE.exitCode,
+        );
+      }
 
-    const customEvent = {
-      type: params.type,
-      timestamp: new Date().toISOString(),
-      author,
-      content: params.content,
-    };
+      // Validate content — must be a plain object (not null, not array)
+      if (
+        typeof params.content !== "object" ||
+        params.content === null ||
+        Array.isArray(params.content)
+      ) {
+        return new AgentrackError(
+          ErrorCodes.INVALID_PARAMS.result,
+          "Event `content` must be a plain JSON object.",
+          ErrorCodes.INVALID_PARAMS.exitCode,
+        );
+      }
 
-    await appendEvent(issueFilePath, customEvent);
+      const customEvent = {
+        type: params.type,
+        timestamp: new Date().toISOString(),
+        author,
+        content: params.content,
+      };
 
-    return { result: "OK" };
+      await appendEvent(issueFilePath, customEvent);
+
+      return { result: "OK" };
+    });
   }
 
   /**
@@ -1075,25 +1016,21 @@ export class Tracker {
   }
 
   /**
-   * Delete an issue and all its descendants.
-   *
-   * Hard deletes the issue and all children (depth-first, leaves first) from:
-   * - index.json (entries and childrenOf references)
-   * - dependencies.json (all blockage references)
-   * - mentions.json (all mention entries)
-   * - Event files on disk
+   * Hard delete an unreferenced issue from the index, mentions, and event files.
+   * Deletion is rejected while children or dependency edges refer to the issue; callers
+   * must explicitly remove those references first.
    *
    * @param id - The issue ID to delete
    * @param params - Optional parameters
    * @param params.author - Override author (resolved by auth layer if not provided)
-   * @returns `{ result: "OK", deletedIds }` with all deleted IDs in order, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} NOT_FOUND if issue ID is not in the index
+   * @returns `{ result: "OK", deletedIds }` containing the deleted ID, or a AgentrackError
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError NOT_FOUND if issue ID is not in the index
    *
    * @example
    * ```typescript
    * const result = await tracker.issueDelete("abc123def4");
-   * if (result.result === "OK") console.log("Deleted:", result.deletedIds);
+   * if ("deletedIds" in result) console.log("Deleted:", result.deletedIds);
    * ```
    */
   async issueDelete(id: IssueId, _params?: IssueDeleteParams): Promise<IssueDeleteResult> {
@@ -1106,103 +1043,133 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: true });
-    if (authResult instanceof AgentrackError) return authResult;
+    return runTrackerOperation(trackerDir, "issueDelete", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const index = await readIndex(trackerDir);
-    const entry = findEntry(index, id);
-    if (!entry) {
-      throw new AgentrackError(
-        ErrorCodes.NOT_FOUND.result,
-        `Issue \`${id}\` not found in index.`,
-        ErrorCodes.NOT_FOUND.exitCode,
-      );
-    }
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: true });
+      if (authResult instanceof AgentrackError) return authResult;
 
-    // Collect ALL descendants recursively (depth-first, build flat array leaves-first)
-    const collectDescendants = (parentId: IssueId): IssueId[] => {
-      const childIds = getChildren(index, parentId);
-      const result: IssueId[] = [];
-      for (const childId of childIds) {
-        // Recurse into this child's children first (depth-first)
-        result.push(...collectDescendants(childId));
-        result.push(childId);
+      const index = await readIndex(trackerDir);
+      const entry = findEntry(index, id);
+      if (!entry) {
+        throw new AgentrackError(
+          ErrorCodes.NOT_FOUND.result,
+          `Issue \`${id}\` not found in index.`,
+          ErrorCodes.NOT_FOUND.exitCode,
+        );
       }
-      return result;
-    };
 
-    const descendantIds = collectDescendants(id);
+      const milestoneRefs = await milestonesTriggeringIssue(context, id);
+      if (milestoneRefs.length > 0) {
+        throw new AgentrackError(
+          ErrorCodes.HIERARCHY_CONSTRAINT.result,
+          `Cannot delete issue \`${id}\` while milestones reference it (${milestoneRefs.join(", ")}). Unlink or delete those milestones first.`,
+          ErrorCodes.HIERARCHY_CONSTRAINT.exitCode,
+        );
+      }
 
-    let updatedIndex = index;
-    let deps = await readDependencies(trackerDir);
+      let deps = await readDependencies(trackerDir);
+      const childIds = getChildren(index, id);
+      const blockageRefs = [
+        ...(deps.blockedBy[id] ?? []).map((edge) => edge.blockerId),
+        ...(deps.blocks[id] ?? []).map((edge) => edge.blockedId),
+      ];
+      if (childIds.length > 0 || blockageRefs.length > 0) {
+        const references = [
+          ...(childIds.length > 0 ? [`children: ${childIds.join(", ")}`] : []),
+          ...(blockageRefs.length > 0 ? [`blockages: ${[...new Set(blockageRefs)].join(", ")}`] : []),
+        ];
+        throw new AgentrackError(
+          ErrorCodes.HIERARCHY_CONSTRAINT.result,
+          `Cannot delete issue \`${id}\` while it is referenced (${references.join("; ")}). Remove the relationships and reparent or delete its children first.`,
+          ErrorCodes.HIERARCHY_CONSTRAINT.exitCode,
+        );
+      }
 
-    // Delete descendants (leaves first, parents last)
-    for (const descendantId of descendantIds) {
-      const descendantEntry = findEntry(updatedIndex, descendantId);
+      // Collect descendants recursively (empty after the child-reference check).
+      const collectDescendants = (parentId: IssueId): IssueId[] => {
+        const childIds = getChildren(index, parentId);
+        const result: IssueId[] = [];
+        for (const childId of childIds) {
+          // Recurse into this child's children first (depth-first)
+          result.push(...collectDescendants(childId));
+          result.push(childId);
+        }
+        return result;
+      };
 
+      const descendantIds = collectDescendants(id);
+
+      let updatedIndex = index;
+
+      // Delete descendants (leaves first, parents last)
+      for (const descendantId of descendantIds) {
+        const descendantEntry = findEntry(updatedIndex, descendantId);
+
+        // Clean blockages
+        deps = removeAllBlockagesForIssue(deps, descendantId);
+
+        // Clean mentions
+        await removeIssueMentions(trackerDir, descendantId);
+
+        // Delete event file from disk
+        if (descendantEntry) {
+          const filePath = join(trackerDir, descendantEntry.path);
+          currentTransactionContext()!.delete(
+            relative(currentTransactionContext()!.trackerPath, filePath),
+          );
+
+          // Remove from parent's childrenOf
+          if (descendantEntry.parentId) {
+            updatedIndex = removeChild(updatedIndex, descendantEntry.parentId, descendantId);
+          }
+        }
+
+        // Remove childrenOf key for this descendant (cleanup)
+        if (updatedIndex.childrenOf[descendantId]) {
+          const { [descendantId]: _, ...restChildrenOf } = updatedIndex.childrenOf;
+          updatedIndex = { ...updatedIndex, childrenOf: restChildrenOf };
+        }
+
+        // Remove from index
+        updatedIndex = removeEntry(updatedIndex, descendantId);
+      }
+
+      // Delete the target issue itself
       // Clean blockages
-      deps = removeAllBlockagesForIssue(deps, descendantId);
+      deps = removeAllBlockagesForIssue(deps, id);
 
       // Clean mentions
-      await removeIssueMentions(trackerDir, descendantId);
+      await removeIssueMentions(trackerDir, id);
 
       // Delete event file from disk
-      if (descendantEntry) {
-        const filePath = join(trackerDir, descendantEntry.path);
-        if (existsSync(filePath)) {
-          unlinkSync(filePath);
-        }
+      const filePath = join(trackerDir, entry.path);
+      currentTransactionContext()!.delete(
+        relative(currentTransactionContext()!.trackerPath, filePath),
+      );
 
-        // Remove from parent's childrenOf
-        if (descendantEntry.parentId) {
-          updatedIndex = removeChild(updatedIndex, descendantEntry.parentId, descendantId);
-        }
+      // Remove from parent's childrenOf
+      if (entry.parentId) {
+        updatedIndex = removeChild(updatedIndex, entry.parentId, id);
       }
 
-      // Remove childrenOf key for this descendant (cleanup)
-      if (updatedIndex.childrenOf[descendantId]) {
-        const { [descendantId]: _, ...restChildrenOf } = updatedIndex.childrenOf;
+      // Remove childrenOf key for target (cleanup)
+      if (updatedIndex.childrenOf[id]) {
+        const { [id]: _, ...restChildrenOf } = updatedIndex.childrenOf;
         updatedIndex = { ...updatedIndex, childrenOf: restChildrenOf };
       }
 
       // Remove from index
-      updatedIndex = removeEntry(updatedIndex, descendantId);
-    }
+      updatedIndex = removeEntry(updatedIndex, id);
 
-    // Delete the target issue itself
-    // Clean blockages
-    deps = removeAllBlockagesForIssue(deps, id);
+      // Write updated files
+      await writeIndex(trackerDir, updatedIndex);
+      await writeDependencies(trackerDir, deps);
 
-    // Clean mentions
-    await removeIssueMentions(trackerDir, id);
-
-    // Delete event file from disk
-    const filePath = join(trackerDir, entry.path);
-    if (existsSync(filePath)) {
-      unlinkSync(filePath);
-    }
-
-    // Remove from parent's childrenOf
-    if (entry.parentId) {
-      updatedIndex = removeChild(updatedIndex, entry.parentId, id);
-    }
-
-    // Remove childrenOf key for target (cleanup)
-    if (updatedIndex.childrenOf[id]) {
-      const { [id]: _, ...restChildrenOf } = updatedIndex.childrenOf;
-      updatedIndex = { ...updatedIndex, childrenOf: restChildrenOf };
-    }
-
-    // Remove from index
-    updatedIndex = removeEntry(updatedIndex, id);
-
-    // Write updated files
-    await writeIndex(trackerDir, updatedIndex);
-    await writeDependencies(trackerDir, deps);
-
-    return { result: "OK", deletedIds: [...descendantIds, id] };
+      return { result: "OK", deletedIds: [...descendantIds, id] };
+    });
   }
 
   // ─── Comments ─────────────────────────────────────────────────────
@@ -1217,15 +1184,16 @@ export class Tracker {
    * @param params.content - The comment content
    * @param params.author - Override author (resolved by auth layer if not provided)
    * @returns `{ result: "OK", commentId }` on success, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} NOT_FOUND if issue ID is not in the index
-   * @throws {AgentrackError} ISSUE_MISSING if index entry exists but file is missing
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError NOT_FOUND if issue ID is not in the index
+   * @remarks Returns an AgentrackError ISSUE_MISSING if index entry exists but file is missing
    *
    * @example
    * ```typescript
-   * const { commentId } = await tracker.commentsAdd("abc123def4", {
+   * const result = await tracker.commentsAdd("abc123def4", {
    *   content: "This looks like a duplicate.",
    * });
+   * if ("commentId" in result) console.log("Added comment", result.commentId);
    * ```
    */
   async commentsAdd(id: IssueId, params: CommentAddParams): Promise<CommentAddResult> {
@@ -1238,60 +1206,64 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: true });
-    if (authResult instanceof AgentrackError) return authResult;
-    const author = params.author ?? authResult.author;
+    return runTrackerOperation(trackerDir, "commentsAdd", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const index = await readIndex(trackerDir);
-    const entry = findEntry(index, id);
-    if (!entry) {
-      throw new AgentrackError(
-        ErrorCodes.NOT_FOUND.result,
-        `Issue \`${id}\` not found in index.`,
-        ErrorCodes.NOT_FOUND.exitCode,
-      );
-    }
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: true });
+      if (authResult instanceof AgentrackError) return authResult;
+      const author = params.author ?? authResult.author;
 
-    const issueFilePath = join(trackerDir, entry.path);
-    if (!existsSync(issueFilePath)) {
-      throw new AgentrackError(
-        ErrorCodes.ISSUE_MISSING.result,
-        `Issue file for \`${id}\` is missing.`,
-        ErrorCodes.ISSUE_MISSING.exitCode,
-      );
-    }
+      const index = await readIndex(trackerDir);
+      const entry = findEntry(index, id);
+      if (!entry) {
+        throw new AgentrackError(
+          ErrorCodes.NOT_FOUND.result,
+          `Issue \`${id}\` not found in index.`,
+          ErrorCodes.NOT_FOUND.exitCode,
+        );
+      }
 
-    const commentId = generateCommentId();
-    const now = new Date().toISOString();
+      const issueFilePath = join(trackerDir, entry.path);
+      if (!existsSync(issueFilePath)) {
+        throw new AgentrackError(
+          ErrorCodes.ISSUE_MISSING.result,
+          `Issue file for \`${id}\` is missing.`,
+          ErrorCodes.ISSUE_MISSING.exitCode,
+        );
+      }
 
-    const commentEvent = {
-      type: "comment" as const,
-      timestamp: now,
-      author,
-      content: { id: commentId, content: params.content },
-    };
+      const commentId = generateCommentId();
+      const now = new Date().toISOString();
 
-    await appendEvent(issueFilePath, commentEvent);
+      const commentEvent = {
+        type: "comment" as const,
+        timestamp: now,
+        author,
+        content: { id: commentId, content: params.content },
+      };
 
-    // Index mentions
-    const registeredUsers = users.users.map((u) => u.name);
-    const mentionedUsers = extractMentions(params.content, registeredUsers);
-    if (mentionedUsers.length > 0) {
-      const mentionEntries: MentionEntry[] = mentionedUsers.map((userName) => ({
-        id: generateId(),
-        createdAt: now,
-        mentionedUser: userName,
-        mentionedBy: author,
-        issueId: id,
-        commentId,
-        isRead: false,
-      }));
-      await addMentionEntries(trackerDir, mentionEntries);
-    }
+      await appendEvent(issueFilePath, commentEvent);
 
-    return { result: "OK", commentId };
+      // Index mentions
+      const registeredUsers = users.users.map((u) => u.name);
+      const mentionedUsers = extractMentions(params.content, registeredUsers);
+      if (mentionedUsers.length > 0) {
+        const mentionEntries: MentionEntry[] = mentionedUsers.map((userName) => ({
+          id: generateId(),
+          createdAt: now,
+          mentionedUser: userName,
+          mentionedBy: author,
+          issueId: id,
+          commentId,
+          isRead: false,
+        }));
+        await addMentionEntries(trackerDir, mentionEntries);
+      }
+
+      return { result: "OK", commentId };
+    });
   }
 
   /**
@@ -1306,10 +1278,10 @@ export class Tracker {
    * @param params.content - The new comment content
    * @param params.author - Override author (resolved by auth layer if not provided)
    * @returns `{ result: "OK" }` on success, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} NOT_FOUND if issue ID is not in the index
-   * @throws {AgentrackError} ISSUE_MISSING if index entry exists but file is missing
-   * @throws {AgentrackError} COMMENT_NOT_FOUND if comment ID is not found
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError NOT_FOUND if issue ID is not in the index
+   * @remarks Returns an AgentrackError ISSUE_MISSING if index entry exists but file is missing
+   * @remarks Returns an AgentrackError COMMENT_NOT_FOUND if comment ID is not found
    */
   async commentsUpdate(
     id: IssueId,
@@ -1325,70 +1297,74 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: true });
-    if (authResult instanceof AgentrackError) return authResult;
-    const author = params.author ?? authResult.author;
+    return runTrackerOperation(trackerDir, "commentsUpdate", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const index = await readIndex(trackerDir);
-    const entry = findEntry(index, id);
-    if (!entry) {
-      throw new AgentrackError(
-        ErrorCodes.NOT_FOUND.result,
-        `Issue \`${id}\` not found in index.`,
-        ErrorCodes.NOT_FOUND.exitCode,
-      );
-    }
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: true });
+      if (authResult instanceof AgentrackError) return authResult;
+      const author = params.author ?? authResult.author;
 
-    const issueFilePath = join(trackerDir, entry.path);
-    if (!existsSync(issueFilePath)) {
-      throw new AgentrackError(
-        ErrorCodes.ISSUE_MISSING.result,
-        `Issue file for \`${id}\` is missing.`,
-        ErrorCodes.ISSUE_MISSING.exitCode,
-      );
-    }
+      const index = await readIndex(trackerDir);
+      const entry = findEntry(index, id);
+      if (!entry) {
+        throw new AgentrackError(
+          ErrorCodes.NOT_FOUND.result,
+          `Issue \`${id}\` not found in index.`,
+          ErrorCodes.NOT_FOUND.exitCode,
+        );
+      }
 
-    const events = await replayEvents(issueFilePath);
-    const comments = computeComments(events);
-    if (!comments.find((c) => c.id === commentId)) {
-      throw new AgentrackError(
-        ErrorCodes.COMMENT_NOT_FOUND.result,
-        `Comment \`${commentId}\` not found.`,
-        ErrorCodes.COMMENT_NOT_FOUND.exitCode,
-      );
-    }
+      const issueFilePath = join(trackerDir, entry.path);
+      if (!existsSync(issueFilePath)) {
+        throw new AgentrackError(
+          ErrorCodes.ISSUE_MISSING.result,
+          `Issue file for \`${id}\` is missing.`,
+          ErrorCodes.ISSUE_MISSING.exitCode,
+        );
+      }
 
-    const now = new Date().toISOString();
+      const events = await replayEvents(issueFilePath);
+      const comments = computeComments(events);
+      if (!comments.find((c) => c.id === commentId)) {
+        throw new AgentrackError(
+          ErrorCodes.COMMENT_NOT_FOUND.result,
+          `Comment \`${commentId}\` not found.`,
+          ErrorCodes.COMMENT_NOT_FOUND.exitCode,
+        );
+      }
 
-    const updateEvent = {
-      type: "comment-update" as const,
-      timestamp: now,
-      author,
-      content: { id: commentId, content: params.content },
-    };
+      const now = new Date().toISOString();
 
-    await appendEvent(issueFilePath, updateEvent);
+      const updateEvent = {
+        type: "comment-update" as const,
+        timestamp: now,
+        author,
+        content: { id: commentId, content: params.content },
+      };
 
-    // Re-index mentions: remove old, add new
-    await removeCommentMentions(trackerDir, commentId);
-    const registeredUsers = users.users.map((u) => u.name);
-    const mentionedUsers = extractMentions(params.content, registeredUsers);
-    if (mentionedUsers.length > 0) {
-      const mentionEntries: MentionEntry[] = mentionedUsers.map((userName) => ({
-        id: generateId(),
-        createdAt: now,
-        mentionedUser: userName,
-        mentionedBy: author,
-        issueId: id,
-        commentId,
-        isRead: false,
-      }));
-      await addMentionEntries(trackerDir, mentionEntries);
-    }
+      await appendEvent(issueFilePath, updateEvent);
 
-    return { result: "OK" };
+      // Re-index mentions: remove old, add new
+      await removeCommentMentions(trackerDir, commentId);
+      const registeredUsers = users.users.map((u) => u.name);
+      const mentionedUsers = extractMentions(params.content, registeredUsers);
+      if (mentionedUsers.length > 0) {
+        const mentionEntries: MentionEntry[] = mentionedUsers.map((userName) => ({
+          id: generateId(),
+          createdAt: now,
+          mentionedUser: userName,
+          mentionedBy: author,
+          issueId: id,
+          commentId,
+          isRead: false,
+        }));
+        await addMentionEntries(trackerDir, mentionEntries);
+      }
+
+      return { result: "OK" };
+    });
   }
 
   /**
@@ -1403,10 +1379,10 @@ export class Tracker {
    * @param params - Optional parameters
    * @param params.author - Override author (resolved by auth layer if not provided)
    * @returns `{ result: "OK" }` on success, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} NOT_FOUND if issue ID is not in the index
-   * @throws {AgentrackError} ISSUE_MISSING if index entry exists but file is missing
-   * @throws {AgentrackError} COMMENT_NOT_FOUND if comment ID is not found or already deleted
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError NOT_FOUND if issue ID is not in the index
+   * @remarks Returns an AgentrackError ISSUE_MISSING if index entry exists but file is missing
+   * @remarks Returns an AgentrackError COMMENT_NOT_FOUND if comment ID is not found or already deleted
    */
   async commentsDelete(
     id: IssueId,
@@ -1422,56 +1398,60 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: true });
-    if (authResult instanceof AgentrackError) return authResult;
-    const author = params?.author ?? authResult.author;
+    return runTrackerOperation(trackerDir, "commentsDelete", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const index = await readIndex(trackerDir);
-    const entry = findEntry(index, id);
-    if (!entry) {
-      throw new AgentrackError(
-        ErrorCodes.NOT_FOUND.result,
-        `Issue \`${id}\` not found in index.`,
-        ErrorCodes.NOT_FOUND.exitCode,
-      );
-    }
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: true });
+      if (authResult instanceof AgentrackError) return authResult;
+      const author = params?.author ?? authResult.author;
 
-    const issueFilePath = join(trackerDir, entry.path);
-    if (!existsSync(issueFilePath)) {
-      throw new AgentrackError(
-        ErrorCodes.ISSUE_MISSING.result,
-        `Issue file for \`${id}\` is missing.`,
-        ErrorCodes.ISSUE_MISSING.exitCode,
-      );
-    }
+      const index = await readIndex(trackerDir);
+      const entry = findEntry(index, id);
+      if (!entry) {
+        throw new AgentrackError(
+          ErrorCodes.NOT_FOUND.result,
+          `Issue \`${id}\` not found in index.`,
+          ErrorCodes.NOT_FOUND.exitCode,
+        );
+      }
 
-    const events = await replayEvents(issueFilePath);
-    const comments = computeComments(events);
-    if (!comments.find((c) => c.id === commentId)) {
-      throw new AgentrackError(
-        ErrorCodes.COMMENT_NOT_FOUND.result,
-        `Comment \`${commentId}\` not found.`,
-        ErrorCodes.COMMENT_NOT_FOUND.exitCode,
-      );
-    }
+      const issueFilePath = join(trackerDir, entry.path);
+      if (!existsSync(issueFilePath)) {
+        throw new AgentrackError(
+          ErrorCodes.ISSUE_MISSING.result,
+          `Issue file for \`${id}\` is missing.`,
+          ErrorCodes.ISSUE_MISSING.exitCode,
+        );
+      }
 
-    const now = new Date().toISOString();
+      const events = await replayEvents(issueFilePath);
+      const comments = computeComments(events);
+      if (!comments.find((c) => c.id === commentId)) {
+        throw new AgentrackError(
+          ErrorCodes.COMMENT_NOT_FOUND.result,
+          `Comment \`${commentId}\` not found.`,
+          ErrorCodes.COMMENT_NOT_FOUND.exitCode,
+        );
+      }
 
-    const deleteEvent = {
-      type: "comment-delete" as const,
-      timestamp: now,
-      author,
-      content: { id: commentId },
-    };
+      const now = new Date().toISOString();
 
-    await appendEvent(issueFilePath, deleteEvent);
+      const deleteEvent = {
+        type: "comment-delete" as const,
+        timestamp: now,
+        author,
+        content: { id: commentId },
+      };
 
-    // Remove mentions for the deleted comment
-    await removeCommentMentions(trackerDir, commentId);
+      await appendEvent(issueFilePath, deleteEvent);
 
-    return { result: "OK" };
+      // Remove mentions for the deleted comment
+      await removeCommentMentions(trackerDir, commentId);
+
+      return { result: "OK" };
+    });
   }
 
   /**
@@ -1482,9 +1462,9 @@ export class Tracker {
    *
    * @param id - The issue ID to list comments for
    * @returns Array of computed comments, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} NOT_FOUND if issue ID is not in the index
-   * @throws {AgentrackError} ISSUE_MISSING if index entry exists but file is missing
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError NOT_FOUND if issue ID is not in the index
+   * @remarks Returns an AgentrackError ISSUE_MISSING if index entry exists but file is missing
    *
    * @example
    * ```typescript
@@ -1504,34 +1484,38 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: false });
-    if (authResult instanceof AgentrackError) {
-      throw authResult;
-    }
+    return runTrackerOperation(trackerDir, "commentsList", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const index = await readIndex(trackerDir);
-    const entry = findEntry(index, id);
-    if (!entry) {
-      throw new AgentrackError(
-        ErrorCodes.NOT_FOUND.result,
-        `Issue \`${id}\` not found in index.`,
-        ErrorCodes.NOT_FOUND.exitCode,
-      );
-    }
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: false });
+      if (authResult instanceof AgentrackError) {
+        throw authResult;
+      }
 
-    const issueFilePath = join(trackerDir, entry.path);
-    if (!existsSync(issueFilePath)) {
-      throw new AgentrackError(
-        ErrorCodes.ISSUE_MISSING.result,
-        `Issue file for \`${id}\` is missing.`,
-        ErrorCodes.ISSUE_MISSING.exitCode,
-      );
-    }
+      const index = await readIndex(trackerDir);
+      const entry = findEntry(index, id);
+      if (!entry) {
+        throw new AgentrackError(
+          ErrorCodes.NOT_FOUND.result,
+          `Issue \`${id}\` not found in index.`,
+          ErrorCodes.NOT_FOUND.exitCode,
+        );
+      }
 
-    const events = await replayEvents(issueFilePath);
-    return computeComments(events);
+      const issueFilePath = join(trackerDir, entry.path);
+      if (!existsSync(issueFilePath)) {
+        throw new AgentrackError(
+          ErrorCodes.ISSUE_MISSING.result,
+          `Issue file for \`${id}\` is missing.`,
+          ErrorCodes.ISSUE_MISSING.exitCode,
+        );
+      }
+
+      const events = await replayEvents(issueFilePath);
+      return computeComments(events);
+    });
   }
 
   // ─── Blockages ────────────────────────────────────────────────────
@@ -1548,9 +1532,9 @@ export class Tracker {
    * @param params.blockerIds - Array of blocker issue IDs
    * @param params.author - Override author (resolved by auth layer if not provided)
    * @returns `{ result: "OK" }` on success, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} NOT_FOUND if blockedId or any blockerId is not in the index
-   * @throws {AgentrackError} BLOCKAGE_CYCLE if adding the blockage would create a cycle
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError NOT_FOUND if blockedId or any blockerId is not in the index
+   * @remarks Returns an AgentrackError BLOCKAGE_CYCLE if adding the blockage would create a cycle
    *
    * @example
    * ```typescript
@@ -1569,72 +1553,76 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: true });
-    if (authResult instanceof AgentrackError) return authResult;
-    const author = params.author ?? authResult.author;
+    return runTrackerOperation(trackerDir, "blockagesAdd", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const index = await readIndex(trackerDir);
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: true });
+      if (authResult instanceof AgentrackError) return authResult;
+      const author = params.author ?? authResult.author;
 
-    // Validate blockedId exists
-    if (!findEntry(index, blockedId)) {
-      throw new AgentrackError(
-        ErrorCodes.NOT_FOUND.result,
-        `Issue \`${blockedId}\` not found in index.`,
-        ErrorCodes.NOT_FOUND.exitCode,
-      );
-    }
+      const index = await readIndex(trackerDir);
 
-    // Validate all blockerIds exist
-    for (const blockerId of params.blockerIds) {
-      if (!findEntry(index, blockerId)) {
+      // Validate blockedId exists
+      if (!findEntry(index, blockedId)) {
         throw new AgentrackError(
           ErrorCodes.NOT_FOUND.result,
-          `Issue \`${blockerId}\` not found in index.`,
+          `Issue \`${blockedId}\` not found in index.`,
           ErrorCodes.NOT_FOUND.exitCode,
         );
       }
-    }
 
-    const deps = await readDependencies(trackerDir);
-
-    // Projected state: deep clone and validate cycle for each blocker
-    let projected = {
-      blockedBy: { ...deps.blockedBy },
-      blocks: { ...deps.blocks },
-    };
-
-    for (const blockerId of params.blockerIds) {
-      projected = addBlockage(projected, blockedId, blockerId);
-      if (detectCycle(projected, blockedId, blockerId)) {
-        throw new AgentrackError(
-          ErrorCodes.BLOCKAGE_CYCLE.result,
-          `Blockage would create a cycle: \`${blockedId}\` → ... → \`${blockerId}\`.`,
-          ErrorCodes.BLOCKAGE_CYCLE.exitCode,
-        );
+      // Validate all blockerIds exist
+      for (const blockerId of params.blockerIds) {
+        if (!findEntry(index, blockerId)) {
+          throw new AgentrackError(
+            ErrorCodes.NOT_FOUND.result,
+            `Issue \`${blockerId}\` not found in index.`,
+            ErrorCodes.NOT_FOUND.exitCode,
+          );
+        }
       }
-    }
 
-    // All passed — write projected state
-    await writeDependencies(trackerDir, projected);
+      const deps = await readDependencies(trackerDir);
 
-    // Append events to blockedId's issue file
-    const blockedEntry = findEntry(index, blockedId)!;
-    const issueFilePath = join(trackerDir, blockedEntry.path);
-
-    for (const blockerId of params.blockerIds) {
-      const now = new Date().toISOString();
-      const event: Event = {
-        type: "blockage-added",
-        timestamp: now,
-        author,
-        content: { blockerId },
+      // Projected state: deep clone and validate cycle for each blocker
+      let projected = {
+        blockedBy: { ...deps.blockedBy },
+        blocks: { ...deps.blocks },
       };
-      await appendEvent(issueFilePath, event);
-    }
 
-    return { result: "OK" };
+      for (const blockerId of params.blockerIds) {
+        projected = addBlockage(projected, blockedId, blockerId);
+        if (detectCycle(projected, blockedId, blockerId)) {
+          throw new AgentrackError(
+            ErrorCodes.BLOCKAGE_CYCLE.result,
+            `Blockage would create a cycle: \`${blockedId}\` → ... → \`${blockerId}\`.`,
+            ErrorCodes.BLOCKAGE_CYCLE.exitCode,
+          );
+        }
+      }
+
+      // All passed — write projected state
+      await writeDependencies(trackerDir, projected);
+
+      // Append events to blockedId's issue file
+      const blockedEntry = findEntry(index, blockedId)!;
+      const issueFilePath = join(trackerDir, blockedEntry.path);
+
+      for (const blockerId of params.blockerIds) {
+        const now = new Date().toISOString();
+        const event: Event = {
+          type: "blockage-added",
+          timestamp: now,
+          author,
+          content: { blockerId },
+        };
+        await appendEvent(issueFilePath, event);
+      }
+
+      return { result: "OK" };
+    });
   }
 
   /**
@@ -1648,8 +1636,8 @@ export class Tracker {
    * @param params.blockerIds - Array of blocker issue IDs to resolve
    * @param params.author - Override author (resolved by auth layer if not provided)
    * @returns `{ result: "OK" }` on success, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} NOT_FOUND if blockedId is not in the index
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError NOT_FOUND if blockedId is not in the index
    *
    * @example
    * ```typescript
@@ -1669,46 +1657,59 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: true });
-    if (authResult instanceof AgentrackError) return authResult;
-    const author = params.author ?? authResult.author;
+    return runTrackerOperation(trackerDir, "blockagesResolve", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const index = await readIndex(trackerDir);
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: true });
+      if (authResult instanceof AgentrackError) return authResult;
+      const author = params.author ?? authResult.author;
 
-    if (!findEntry(index, blockedId)) {
-      throw new AgentrackError(
-        ErrorCodes.NOT_FOUND.result,
-        `Issue \`${blockedId}\` not found in index.`,
-        ErrorCodes.NOT_FOUND.exitCode,
-      );
-    }
+      const index = await readIndex(trackerDir);
 
-    let deps = await readDependencies(trackerDir);
+      if (!findEntry(index, blockedId)) {
+        throw new AgentrackError(
+          ErrorCodes.NOT_FOUND.result,
+          `Issue \`${blockedId}\` not found in index.`,
+          ErrorCodes.NOT_FOUND.exitCode,
+        );
+      }
 
-    for (const blockerId of params.blockerIds) {
-      deps = resolveBlockage(deps, blockedId, blockerId);
-    }
+      let deps = await readDependencies(trackerDir);
+      for (const blockerId of params.blockerIds) {
+        if (!(deps.blockedBy[blockedId] ?? []).some((edge) => edge.blockerId === blockerId)) {
+          throw new AgentrackError(
+            ErrorCodes.NOT_FOUND.result,
+            `Blockage from \`${blockerId}\` to \`${blockedId}\` does not exist.`,
+            ErrorCodes.NOT_FOUND.exitCode,
+          );
+        }
+      }
 
-    await writeDependencies(trackerDir, deps);
+      for (const blockerId of params.blockerIds) {
+        deps = resolveBlockage(deps, blockedId, blockerId);
+      }
 
-    // Append events
-    const blockedEntry = findEntry(index, blockedId)!;
-    const issueFilePath = join(trackerDir, blockedEntry.path);
+      await writeDependencies(trackerDir, deps);
 
-    for (const blockerId of params.blockerIds) {
-      const now = new Date().toISOString();
-      const event: Event = {
-        type: "blockage-resolved",
-        timestamp: now,
-        author,
-        content: { blockerId },
-      };
-      await appendEvent(issueFilePath, event);
-    }
+      // Append events
+      const blockedEntry = findEntry(index, blockedId)!;
+      const issueFilePath = join(trackerDir, blockedEntry.path);
 
-    return { result: "OK" };
+      for (const blockerId of params.blockerIds) {
+        const now = new Date().toISOString();
+        const event: Event = {
+          type: "blockage-resolved",
+          timestamp: now,
+          author,
+          content: { blockerId },
+        };
+        await appendEvent(issueFilePath, event);
+      }
+
+      return { result: "OK" };
+    });
   }
 
   /**
@@ -1723,8 +1724,8 @@ export class Tracker {
    * @param params.blockerIds - Array of blocker issue IDs to delete
    * @param params.author - Override author (resolved by auth layer if not provided)
    * @returns `{ result: "OK" }` on success, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} NOT_FOUND if blockedId is not in the index
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError NOT_FOUND if blockedId is not in the index
    *
    * @example
    * ```typescript
@@ -1744,46 +1745,59 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: true });
-    if (authResult instanceof AgentrackError) return authResult;
-    const author = params.author ?? authResult.author;
+    return runTrackerOperation(trackerDir, "blockagesDelete", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const index = await readIndex(trackerDir);
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: true });
+      if (authResult instanceof AgentrackError) return authResult;
+      const author = params.author ?? authResult.author;
 
-    if (!findEntry(index, blockedId)) {
-      throw new AgentrackError(
-        ErrorCodes.NOT_FOUND.result,
-        `Issue \`${blockedId}\` not found in index.`,
-        ErrorCodes.NOT_FOUND.exitCode,
-      );
-    }
+      const index = await readIndex(trackerDir);
 
-    let deps = await readDependencies(trackerDir);
+      if (!findEntry(index, blockedId)) {
+        throw new AgentrackError(
+          ErrorCodes.NOT_FOUND.result,
+          `Issue \`${blockedId}\` not found in index.`,
+          ErrorCodes.NOT_FOUND.exitCode,
+        );
+      }
 
-    for (const blockerId of params.blockerIds) {
-      deps = deleteBlockage(deps, blockedId, blockerId);
-    }
+      let deps = await readDependencies(trackerDir);
+      for (const blockerId of params.blockerIds) {
+        if (!(deps.blockedBy[blockedId] ?? []).some((edge) => edge.blockerId === blockerId)) {
+          throw new AgentrackError(
+            ErrorCodes.NOT_FOUND.result,
+            `Blockage from \`${blockerId}\` to \`${blockedId}\` does not exist.`,
+            ErrorCodes.NOT_FOUND.exitCode,
+          );
+        }
+      }
 
-    await writeDependencies(trackerDir, deps);
+      for (const blockerId of params.blockerIds) {
+        deps = deleteBlockage(deps, blockedId, blockerId);
+      }
 
-    // Append events
-    const blockedEntry = findEntry(index, blockedId)!;
-    const issueFilePath = join(trackerDir, blockedEntry.path);
+      await writeDependencies(trackerDir, deps);
 
-    for (const blockerId of params.blockerIds) {
-      const now = new Date().toISOString();
-      const event: Event = {
-        type: "blockage-deleted",
-        timestamp: now,
-        author,
-        content: { blockerId },
-      };
-      await appendEvent(issueFilePath, event);
-    }
+      // Append events
+      const blockedEntry = findEntry(index, blockedId)!;
+      const issueFilePath = join(trackerDir, blockedEntry.path);
 
-    return { result: "OK" };
+      for (const blockerId of params.blockerIds) {
+        const now = new Date().toISOString();
+        const event: Event = {
+          type: "blockage-deleted",
+          timestamp: now,
+          author,
+          content: { blockerId },
+        };
+        await appendEvent(issueFilePath, event);
+      }
+
+      return { result: "OK" };
+    });
   }
 
   /**
@@ -1794,13 +1808,13 @@ export class Tracker {
    *
    * @param id - The issue ID to look up blockages for
    * @returns Blockage info with `blockedBy` and `blocks` arrays, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} NOT_FOUND if issue ID is not in the index
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError NOT_FOUND if issue ID is not in the index
    *
    * @example
    * ```typescript
    * const info = await tracker.blockagesList("abc123def4");
-   * if ("issueId" in info)) {
+   * if ("issueId" in info) {
    *   console.log("Blocked by:", info.blockedBy.length);
    *   console.log("Blocks:", info.blocks.length);
    * }
@@ -1816,30 +1830,34 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: false });
-    if (authResult instanceof AgentrackError) {
-      throw authResult;
-    }
+    return runTrackerOperation(trackerDir, "blockagesList", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const index = await readIndex(trackerDir);
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: false });
+      if (authResult instanceof AgentrackError) {
+        throw authResult;
+      }
 
-    if (!findEntry(index, id)) {
-      throw new AgentrackError(
-        ErrorCodes.NOT_FOUND.result,
-        `Issue \`${id}\` not found in index.`,
-        ErrorCodes.NOT_FOUND.exitCode,
-      );
-    }
+      const index = await readIndex(trackerDir);
 
-    const deps = await readDependencies(trackerDir);
+      if (!findEntry(index, id)) {
+        throw new AgentrackError(
+          ErrorCodes.NOT_FOUND.result,
+          `Issue \`${id}\` not found in index.`,
+          ErrorCodes.NOT_FOUND.exitCode,
+        );
+      }
 
-    return {
-      issueId: id,
-      blockedBy: deps.blockedBy[id] ?? [],
-      blocks: deps.blocks[id] ?? [],
-    };
+      const deps = await readDependencies(trackerDir);
+
+      return {
+        issueId: id,
+        blockedBy: deps.blockedBy[id] ?? [],
+        blocks: deps.blocks[id] ?? [],
+      };
+    });
   }
 
   // ─── User Management ──────────────────────────────────────────────
@@ -1852,8 +1870,8 @@ export class Tracker {
    * Names are stored lowercase. The name "anonymous" is reserved.
    *
    * @param name - The user name to register (stored lowercase)
-   * @returns `{ result: "OK", name, token }` on success, or `{ result: "USER_ALREADY_EXISTS", message }`
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
+   * @returns `{ result: "OK", name, token }` on success, or `AgentrackError` with `USER_ALREADY_EXISTS`
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
    *
    * @example
    * ```typescript
@@ -1871,37 +1889,43 @@ export class Tracker {
       );
     }
 
-    const lowerName = name.toLowerCase();
+    return runTrackerOperation(trackerDir, "usersRegister", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    // Reject reserved name
-    if (lowerName === "anonymous") {
-      return {
-        result: "USER_ALREADY_EXISTS",
-        message: `"anonymous" is a reserved name and cannot be registered.`,
+      const lowerName = name.toLowerCase();
+
+      // Reject reserved name
+      if (lowerName === "anonymous") {
+        return new AgentrackError(
+          ErrorCodes.USER_ALREADY_EXISTS.result,
+          `"anonymous" is a reserved name and cannot be registered.`,
+          ErrorCodes.USER_ALREADY_EXISTS.exitCode,
+        );
+      }
+
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+
+      // Check uniqueness
+      if (users.users.find((u) => u.name === lowerName)) {
+        return new AgentrackError(
+          ErrorCodes.USER_ALREADY_EXISTS.result,
+          `User "${lowerName}" already exists.`,
+          ErrorCodes.USER_ALREADY_EXISTS.exitCode,
+        );
+      }
+
+      const token = generateToken();
+      const newUser: UserEntry = {
+        name: lowerName,
+        token,
+        registeredAt: new Date().toISOString(),
       };
-    }
 
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      users.users.push(newUser);
+      await atomicWriteJSON(join(trackerDir, "users.json"), users);
 
-    // Check uniqueness
-    if (users.users.find((u) => u.name === lowerName)) {
-      return {
-        result: "USER_ALREADY_EXISTS",
-        message: `User "${lowerName}" already exists.`,
-      };
-    }
-
-    const token = generateToken();
-    const newUser: UserEntry = {
-      name: lowerName,
-      token,
-      registeredAt: new Date().toISOString(),
-    };
-
-    users.users.push(newUser);
-    await atomicWriteJSON(join(trackerDir, "users.json"), users);
-
-    return { result: "OK", name: lowerName, token };
+      return { result: "OK", name: lowerName, token };
+    });
   }
 
   /**
@@ -1911,8 +1935,8 @@ export class Tracker {
    * Auth requirements depend on the configured mode (read operation).
    *
    * @returns Array of user info objects (no tokens)
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} TOKEN_REQUIRED if auth mode is strict and no token provided
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError TOKEN_REQUIRED if auth mode is strict and no token provided
    *
    * @example
    * ```typescript
@@ -1930,17 +1954,21 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: false });
-    if (authResult instanceof AgentrackError) {
-      throw authResult;
-    }
+    return runTrackerOperation(trackerDir, "usersList", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    return users.users.map((u) => ({
-      name: u.name,
-      registeredAt: u.registeredAt,
-    }));
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: false });
+      if (authResult instanceof AgentrackError) {
+        throw authResult;
+      }
+
+      return users.users.map((u) => ({
+        name: u.name,
+        registeredAt: u.registeredAt,
+      }));
+    });
   }
 
   /**
@@ -1950,14 +1978,14 @@ export class Tracker {
    * Requires authentication (write operation).
    *
    * @param name - The user name to revoke (case-insensitive)
-   * @returns `{ result: "OK" }` on success, or `{ result: "USER_NOT_FOUND", message }`
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} TOKEN_REQUIRED if no token provided in auth-required mode
+   * @returns `{ result: "OK" }` on success, or `AgentrackError` with `USER_NOT_FOUND`
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError TOKEN_REQUIRED if no token provided in auth-required mode
    *
    * @example
    * ```typescript
    * const result = await tracker.usersRevoke("alice");
-   * if (result.result === "OK") console.log("User revoked.");
+   * if (!("exitCode" in result)) console.log("User revoked.");
    * ```
    */
   async usersRevoke(name: string): Promise<UsersRevokeResult> {
@@ -1970,26 +1998,31 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: true });
-    if (authResult instanceof AgentrackError) {
-      throw authResult;
-    }
+    return runTrackerOperation(trackerDir, "usersRevoke", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const lowerName = name.toLowerCase();
-    const userIndex = users.users.findIndex((u) => u.name === lowerName);
-    if (userIndex === -1) {
-      return {
-        result: "USER_NOT_FOUND",
-        message: `User "${lowerName}" not found.`,
-      };
-    }
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: true });
+      if (authResult instanceof AgentrackError) {
+        throw authResult;
+      }
 
-    users.users.splice(userIndex, 1);
-    await atomicWriteJSON(join(trackerDir, "users.json"), users);
+      const lowerName = name.toLowerCase();
+      const userIndex = users.users.findIndex((u) => u.name === lowerName);
+      if (userIndex === -1) {
+        return new AgentrackError(
+          ErrorCodes.USER_NOT_FOUND.result,
+          `User "${lowerName}" not found.`,
+          ErrorCodes.USER_NOT_FOUND.exitCode,
+        );
+      }
 
-    return { result: "OK" };
+      users.users.splice(userIndex, 1);
+      await atomicWriteJSON(join(trackerDir, "users.json"), users);
+
+      return { result: "OK" };
+    });
   }
 
   /**
@@ -2005,9 +2038,9 @@ export class Tracker {
    * @param name - The user name whose token to regenerate (case-insensitive)
    * @param params - Optional parameters
    * @param params.token - Explicit token to authenticate the caller (overrides `AGT_USER_TOKEN`)
-   * @returns `{ result: "OK", name, token }` with the new token, or an error result
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} TOKEN_REQUIRED if no token provided
+   * @returns `{ result: "OK", name, token }` with the new token, or an `AgentrackError`
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError TOKEN_REQUIRED if no token provided
    *
    * @example
    * ```typescript
@@ -2028,42 +2061,48 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({
-      config,
-      users,
-      requiresWrite: true,
-      ...(params?.token !== undefined ? { token: params.token } : {}),
+    return runTrackerOperation(trackerDir, "usersRegenerate", async (context) => {
+      const trackerDir = context.trackerPath;
+
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({
+        config,
+        users,
+        requiresWrite: true,
+        ...(params?.token !== undefined ? { token: params.token } : {}),
+      });
+      if (authResult instanceof AgentrackError) {
+        throw authResult;
+      }
+
+      const callerName = authResult.author;
+      const lowerName = name.toLowerCase();
+
+      // Self-service check: caller must be the target user
+      if (callerName !== lowerName) {
+        return new AgentrackError(
+          ErrorCodes.INVALID_TOKEN.result,
+          "You can only regenerate your own token.",
+          ErrorCodes.INVALID_TOKEN.exitCode,
+        );
+      }
+
+      const user = users.users.find((u) => u.name === lowerName);
+      if (!user) {
+        return new AgentrackError(
+          ErrorCodes.USER_NOT_FOUND.result,
+          `User "${lowerName}" not found.`,
+          ErrorCodes.USER_NOT_FOUND.exitCode,
+        );
+      }
+
+      const newToken = generateToken();
+      user.token = newToken;
+      await atomicWriteJSON(join(trackerDir, "users.json"), users);
+
+      return { result: "OK", name: lowerName, token: newToken };
     });
-    if (authResult instanceof AgentrackError) {
-      throw authResult;
-    }
-
-    const callerName = authResult.author;
-    const lowerName = name.toLowerCase();
-
-    // Self-service check: caller must be the target user
-    if (callerName !== lowerName) {
-      return {
-        result: "INVALID_TOKEN",
-        message: "You can only regenerate your own token.",
-      };
-    }
-
-    const user = users.users.find((u) => u.name === lowerName);
-    if (!user) {
-      return {
-        result: "USER_NOT_FOUND",
-        message: `User "${lowerName}" not found.`,
-      };
-    }
-
-    const newToken = generateToken();
-    user.token = newToken;
-    await atomicWriteJSON(join(trackerDir, "users.json"), users);
-
-    return { result: "OK", name: lowerName, token: newToken };
   }
 
   // ─── Mentions ─────────────────────────────────────────────────────
@@ -2077,8 +2116,8 @@ export class Tracker {
    * @param options - Optional flags
    * @param options.includeReads - Include read mentions alongside unread
    * @returns Array of mention results, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} USER_NOT_FOUND if the user is not registered
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError USER_NOT_FOUND if the user is not registered
    */
   async mentionsList(
     userName: string,
@@ -2093,36 +2132,38 @@ export class Tracker {
       );
     }
 
-    const lowerName = userName.toLowerCase();
+    return runTrackerOperation(trackerDir, "mentionsList", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    // Validate user is registered
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    if (!users.users.find((u) => u.name === lowerName)) {
-      return new AgentrackError(
-        ErrorCodes.USER_NOT_FOUND.result,
-        `User "${lowerName}" not found.`,
-        ErrorCodes.USER_NOT_FOUND.exitCode,
-      );
-    }
+      const lowerName = userName.toLowerCase();
 
-    const mentions = readMentionsFile(trackerDir);
-    const entries = mentions[lowerName] ?? [];
+      // Validate user is registered
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      if (!users.users.find((u) => u.name === lowerName)) {
+        return new AgentrackError(
+          ErrorCodes.USER_NOT_FOUND.result,
+          `User "${lowerName}" not found.`,
+          ErrorCodes.USER_NOT_FOUND.exitCode,
+        );
+      }
 
-    // Filter by read status unless includeReads is set
-    const filtered = options?.includeReads
-      ? entries
-      : entries.filter((e) => !e.isRead);
+      const mentions = await readMentionsFileWithContext(trackerDir, context);
+      const entries = mentions[lowerName] ?? [];
 
-    return filtered
-      .map((entry) => ({
-        id: entry.id,
-        mentionedBy: entry.mentionedBy,
-        issueId: entry.issueId,
-        commentId: entry.commentId,
-        createdAt: entry.createdAt,
-        isRead: entry.isRead,
-      }))
-      .sort((a, b) => (a.createdAt > b.createdAt ? -1 : a.createdAt < b.createdAt ? 1 : 0));
+      // Filter by read status unless includeReads is set
+      const filtered = options?.includeReads ? entries : entries.filter((e) => !e.isRead);
+
+      return filtered
+        .map((entry) => ({
+          id: entry.id,
+          mentionedBy: entry.mentionedBy,
+          issueId: entry.issueId,
+          commentId: entry.commentId,
+          createdAt: entry.createdAt,
+          isRead: entry.isRead,
+        }))
+        .sort((a, b) => (a.createdAt > b.createdAt ? -1 : a.createdAt < b.createdAt ? 1 : 0));
+    });
   }
 
   /**
@@ -2132,9 +2173,9 @@ export class Tracker {
    *
    * @param mentionId - The mention ID to look up
    * @returns The mention with comment and issue context, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} MENTION_NOT_FOUND if the mention ID doesn't exist
-   * @throws {AgentrackError} COMMENT_NOT_FOUND if the source comment was deleted
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError MENTION_NOT_FOUND if the mention ID doesn't exist
+   * @remarks Returns an AgentrackError COMMENT_NOT_FOUND if the source comment was deleted
    */
   async mentionsView(mentionId: string): Promise<MentionsViewResult> {
     const trackerDir = resolveTrackerDir(this.cwd);
@@ -2146,65 +2187,69 @@ export class Tracker {
       );
     }
 
-    const found = findMentionById(trackerDir, mentionId);
-    if (!found) {
-      return new AgentrackError(
-        ErrorCodes.MENTION_NOT_FOUND.result,
-        `Mention \`${mentionId}\` not found.`,
-        ErrorCodes.MENTION_NOT_FOUND.exitCode,
-      );
-    }
+    return runTrackerOperation(trackerDir, "mentionsView", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const { entry } = found;
+      const found = await findMentionByIdWithContext(trackerDir, mentionId, context);
+      if (!found) {
+        return new AgentrackError(
+          ErrorCodes.MENTION_NOT_FOUND.result,
+          `Mention \`${mentionId}\` not found.`,
+          ErrorCodes.MENTION_NOT_FOUND.exitCode,
+        );
+      }
 
-    // Resolve issue title
-    const index = await readIndex(trackerDir);
-    const issueEntry = findEntry(index, entry.issueId);
+      const { entry } = found;
 
-    // Resolve comment content by replaying events
-    if (!issueEntry) {
-      return new AgentrackError(
-        ErrorCodes.NOT_FOUND.result,
-        `Issue \`${entry.issueId}\` not found.`,
-        ErrorCodes.NOT_FOUND.exitCode,
-      );
-    }
+      // Resolve issue title
+      const index = await readIndex(trackerDir);
+      const issueEntry = findEntry(index, entry.issueId);
 
-    const issueFilePath = join(trackerDir, issueEntry.path);
-    if (!existsSync(issueFilePath)) {
-      return new AgentrackError(
-        ErrorCodes.ISSUE_MISSING.result,
-        `Issue file for \`${entry.issueId}\` is missing.`,
-        ErrorCodes.ISSUE_MISSING.exitCode,
-      );
-    }
+      // Resolve comment content by replaying events
+      if (!issueEntry) {
+        return new AgentrackError(
+          ErrorCodes.NOT_FOUND.result,
+          `Issue \`${entry.issueId}\` not found.`,
+          ErrorCodes.NOT_FOUND.exitCode,
+        );
+      }
 
-    const events = await replayEvents(issueFilePath);
-    const comments = computeComments(events);
-    const comment = comments.find((c) => c.id === entry.commentId);
+      const issueFilePath = join(trackerDir, issueEntry.path);
+      if (!existsSync(issueFilePath)) {
+        return new AgentrackError(
+          ErrorCodes.ISSUE_MISSING.result,
+          `Issue file for \`${entry.issueId}\` is missing.`,
+          ErrorCodes.ISSUE_MISSING.exitCode,
+        );
+      }
 
-    if (!comment) {
-      return new AgentrackError(
-        ErrorCodes.COMMENT_NOT_FOUND.result,
-        `Comment \`${entry.commentId}\` not found (may have been deleted).`,
-        ErrorCodes.COMMENT_NOT_FOUND.exitCode,
-      );
-    }
+      const events = await replayEvents(issueFilePath);
+      const comments = computeComments(events);
+      const comment = comments.find((c) => c.id === entry.commentId);
 
-    return {
-      mention: entry,
-      comment: {
-        id: comment.id,
-        author: comment.author,
-        content: comment.content,
-        timestamp: comment.timestamp,
-        ...(comment.editedAt ? { editedAt: comment.editedAt } : {}),
-      },
-      issue: {
-        id: entry.issueId,
-        title: issueEntry.title,
-      },
-    };
+      if (!comment) {
+        return new AgentrackError(
+          ErrorCodes.COMMENT_NOT_FOUND.result,
+          `Comment \`${entry.commentId}\` not found (may have been deleted).`,
+          ErrorCodes.COMMENT_NOT_FOUND.exitCode,
+        );
+      }
+
+      return {
+        mention: entry,
+        comment: {
+          id: comment.id,
+          author: comment.author,
+          content: comment.content,
+          timestamp: comment.timestamp,
+          ...(comment.editedAt ? { editedAt: comment.editedAt } : {}),
+        },
+        issue: {
+          id: entry.issueId,
+          title: issueEntry.title,
+        },
+      };
+    });
   }
 
   /**
@@ -2214,10 +2259,10 @@ export class Tracker {
    *
    * @param mentionId - The mention ID to mark as read
    * @returns `{ result: "OK" }` on success, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} MENTION_NOT_FOUND if the mention ID doesn't exist
-   * @throws {AgentrackError} MENTION_ACCESS_DENIED if the authenticated user is not the mentioned user
-   * @throws {AgentrackError} TOKEN_REQUIRED if no token provided in auth-required mode
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError MENTION_NOT_FOUND if the mention ID doesn't exist
+   * @remarks Returns an AgentrackError MENTION_ACCESS_DENIED if the authenticated user is not the mentioned user
+   * @remarks Returns an AgentrackError TOKEN_REQUIRED if no token provided in auth-required mode
    */
   async mentionsRead(mentionId: string): Promise<MentionsReadResult> {
     const trackerDir = resolveTrackerDir(this.cwd);
@@ -2229,40 +2274,44 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: true });
-    if (authResult instanceof AgentrackError) return authResult;
-    const callerName = authResult.author;
+    return runTrackerOperation(trackerDir, "mentionsRead", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const found = findMentionById(trackerDir, mentionId);
-    if (!found) {
-      return new AgentrackError(
-        ErrorCodes.MENTION_NOT_FOUND.result,
-        `Mention \`${mentionId}\` not found.`,
-        ErrorCodes.MENTION_NOT_FOUND.exitCode,
-      );
-    }
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: true });
+      if (authResult instanceof AgentrackError) return authResult;
+      const callerName = authResult.author;
 
-    if (found.entry.mentionedUser !== callerName) {
-      return new AgentrackError(
-        ErrorCodes.MENTION_ACCESS_DENIED.result,
-        `Only the mentioned user (${found.entry.mentionedUser}) can mark this mention as read.`,
-        ErrorCodes.MENTION_ACCESS_DENIED.exitCode,
-      );
-    }
+      const found = await findMentionByIdWithContext(trackerDir, mentionId, context);
+      if (!found) {
+        return new AgentrackError(
+          ErrorCodes.MENTION_NOT_FOUND.result,
+          `Mention \`${mentionId}\` not found.`,
+          ErrorCodes.MENTION_NOT_FOUND.exitCode,
+        );
+      }
 
-    // Update the mention
-    const mentions = readMentionsFile(trackerDir);
-    const userEntries = mentions[found.user];
-    if (userEntries) {
-      mentions[found.user] = userEntries.map((e) =>
-        e.id === mentionId ? { ...e, isRead: true } : e,
-      );
-      await writeMentionsFile(trackerDir, mentions);
-    }
+      if (found.entry.mentionedUser !== callerName) {
+        return new AgentrackError(
+          ErrorCodes.MENTION_ACCESS_DENIED.result,
+          `Only the mentioned user (${found.entry.mentionedUser}) can mark this mention as read.`,
+          ErrorCodes.MENTION_ACCESS_DENIED.exitCode,
+        );
+      }
 
-    return { result: "OK" };
+      // Update the mention
+      const mentions = await readMentionsFileWithContext(trackerDir, context);
+      const userEntries = mentions[found.user];
+      if (userEntries) {
+        mentions[found.user] = userEntries.map((e) =>
+          e.id === mentionId ? { ...e, isRead: true } : e,
+        );
+        await writeMentionsFile(trackerDir, mentions);
+      }
+
+      return { result: "OK" };
+    });
   }
 
   /**
@@ -2272,10 +2321,10 @@ export class Tracker {
    *
    * @param mentionId - The mention ID to mark as unread
    * @returns `{ result: "OK" }` on success, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
-   * @throws {AgentrackError} MENTION_NOT_FOUND if the mention ID doesn't exist
-   * @throws {AgentrackError} MENTION_ACCESS_DENIED if the authenticated user is not the mentioned user
-   * @throws {AgentrackError} TOKEN_REQUIRED if no token provided in auth-required mode
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError MENTION_NOT_FOUND if the mention ID doesn't exist
+   * @remarks Returns an AgentrackError MENTION_ACCESS_DENIED if the authenticated user is not the mentioned user
+   * @remarks Returns an AgentrackError TOKEN_REQUIRED if no token provided in auth-required mode
    */
   async mentionsUnread(mentionId: string): Promise<MentionsUnreadResult> {
     const trackerDir = resolveTrackerDir(this.cwd);
@@ -2287,40 +2336,44 @@ export class Tracker {
       );
     }
 
-    const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
-    const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
-    const authResult = resolveAuthor({ config, users, requiresWrite: true });
-    if (authResult instanceof AgentrackError) return authResult;
-    const callerName = authResult.author;
+    return runTrackerOperation(trackerDir, "mentionsUnread", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const found = findMentionById(trackerDir, mentionId);
-    if (!found) {
-      return new AgentrackError(
-        ErrorCodes.MENTION_NOT_FOUND.result,
-        `Mention \`${mentionId}\` not found.`,
-        ErrorCodes.MENTION_NOT_FOUND.exitCode,
-      );
-    }
+      const config = await readJSON<ConfigFile>(join(trackerDir, "config.json"));
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const authResult = resolveAuthor({ config, users, requiresWrite: true });
+      if (authResult instanceof AgentrackError) return authResult;
+      const callerName = authResult.author;
 
-    if (found.entry.mentionedUser !== callerName) {
-      return new AgentrackError(
-        ErrorCodes.MENTION_ACCESS_DENIED.result,
-        `Only the mentioned user (${found.entry.mentionedUser}) can mark this mention as unread.`,
-        ErrorCodes.MENTION_ACCESS_DENIED.exitCode,
-      );
-    }
+      const found = await findMentionByIdWithContext(trackerDir, mentionId, context);
+      if (!found) {
+        return new AgentrackError(
+          ErrorCodes.MENTION_NOT_FOUND.result,
+          `Mention \`${mentionId}\` not found.`,
+          ErrorCodes.MENTION_NOT_FOUND.exitCode,
+        );
+      }
 
-    // Update the mention
-    const mentions = readMentionsFile(trackerDir);
-    const userEntries = mentions[found.user];
-    if (userEntries) {
-      mentions[found.user] = userEntries.map((e) =>
-        e.id === mentionId ? { ...e, isRead: false } : e,
-      );
-      await writeMentionsFile(trackerDir, mentions);
-    }
+      if (found.entry.mentionedUser !== callerName) {
+        return new AgentrackError(
+          ErrorCodes.MENTION_ACCESS_DENIED.result,
+          `Only the mentioned user (${found.entry.mentionedUser}) can mark this mention as unread.`,
+          ErrorCodes.MENTION_ACCESS_DENIED.exitCode,
+        );
+      }
 
-    return { result: "OK" };
+      // Update the mention
+      const mentions = await readMentionsFileWithContext(trackerDir, context);
+      const userEntries = mentions[found.user];
+      if (userEntries) {
+        mentions[found.user] = userEntries.map((e) =>
+          e.id === mentionId ? { ...e, isRead: false } : e,
+        );
+        await writeMentionsFile(trackerDir, mentions);
+      }
+
+      return { result: "OK" };
+    });
   }
 
   /**
@@ -2331,7 +2384,7 @@ export class Tracker {
    * Requires no auth (system operation).
    *
    * @returns `{ result: "OK", mentionCount }` on success, or a AgentrackError
-   * @throws {AgentrackError} NOT_INITIALIZED if no `.agentrack/` directory
+   * @remarks Returns an AgentrackError NOT_INITIALIZED if no `.agentrack/` directory
    */
   async mentionsRebuild(): Promise<MentionsRebuildResult> {
     const trackerDir = resolveTrackerDir(this.cwd);
@@ -2343,19 +2396,18 @@ export class Tracker {
       );
     }
 
-    const index = await readIndex(trackerDir);
-    const allIssues = [...index.open, ...index.closed];
+    return runTrackerOperation(trackerDir, "mentionsRebuild", async (context) => {
+      const trackerDir = context.trackerPath;
 
-    const mentionCount = await rebuildMentionsIndex(
-      trackerDir,
-      allIssues,
-      () => {
-        const usersData = readFileSync(join(trackerDir, "users.json"), "utf-8");
-        const parsed = JSON.parse(usersData) as UsersFile;
-        return parsed.users.map((u) => u.name);
-      },
-    );
+      const index = await readIndex(trackerDir);
+      const allIssues = [...index.open, ...index.closed];
 
-    return { result: "OK", mentionCount };
+      const users = await readJSON<UsersFile>(join(trackerDir, "users.json"));
+      const mentionCount = await rebuildMentionsIndex(trackerDir, allIssues, () => {
+        return users.users.map((u) => u.name);
+      });
+
+      return { result: "OK", mentionCount };
+    });
   }
 }

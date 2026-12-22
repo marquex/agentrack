@@ -9,7 +9,9 @@ export interface AgentrackError {
 
 export interface HealthResponse {
   status: "ok";
-  tracker: "initialized" | "not_initialized";
+  tracker: "initialized" | "not_initialized" | "unavailable";
+  /** Safe diagnostic only; never includes paths, tokens, or library error details. */
+  diagnostic?: string;
 }
 
 /**

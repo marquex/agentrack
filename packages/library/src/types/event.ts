@@ -18,6 +18,14 @@ export interface CreationEvent extends BaseEvent {
   type: "creation";
 }
 
+/** Explicit migration fact assigning an issue's non-negative integer nesting level. */
+export interface LevelAssignedEvent extends BaseEvent {
+  type: "level-assigned";
+  content: {
+    level: number;
+  };
+}
+
 /**
  * Update event — records changes to issue properties.
  * Includes an optional reason field for system-authored auto-promotion events.
@@ -100,6 +108,26 @@ export interface BlockageDeletedEvent extends BaseEvent {
   };
 }
 
+/** Adds a reference to an external agent/tool session; no external resource is fetched. */
+export interface SessionReferenceAddedEvent extends BaseEvent {
+  type: "session-reference-added";
+  content: { reference: {
+    id: string;
+    provider: string;
+    externalSessionId: string;
+    uri?: string;
+    description?: string;
+    author: string;
+    createdAt: string;
+  } };
+}
+
+/** Removes one reference without affecting the external session. */
+export interface SessionReferenceRemovedEvent extends BaseEvent {
+  type: "session-reference-removed";
+  content: { id: string };
+}
+
 /**
  * Custom event — a user or agent-authored event stored alongside reserved events.
  *
@@ -122,6 +150,7 @@ export interface CustomEvent extends BaseEvent {
  */
 export type Event =
   | CreationEvent
+  | LevelAssignedEvent
   | UpdateEvent
   | CommentEvent
   | CommentUpdateEvent
@@ -129,6 +158,8 @@ export type Event =
   | BlockageAddedEvent
   | BlockageResolvedEvent
   | BlockageDeletedEvent
+  | SessionReferenceAddedEvent
+  | SessionReferenceRemovedEvent
   | CustomEvent;
 
 /**
@@ -139,6 +170,7 @@ export type Event =
  */
 export const RESERVED_EVENT_TYPES = [
   "creation",
+  "level-assigned",
   "update",
   "comment",
   "comment-update",
@@ -146,6 +178,8 @@ export const RESERVED_EVENT_TYPES = [
   "blockage-added",
   "blockage-resolved",
   "blockage-deleted",
+  "session-reference-added",
+  "session-reference-removed",
 ] as const;
 
 /** A reserved agentrack event type string. */
@@ -170,6 +204,11 @@ export function isReservedEventType(type: string): boolean {
 /** Narrows to CreationEvent. */
 export function isCreationEvent(event: Event): event is CreationEvent {
   return event.type === "creation";
+}
+
+/** Narrows to LevelAssignedEvent. */
+export function isLevelAssignedEvent(event: Event): event is LevelAssignedEvent {
+  return event.type === "level-assigned";
 }
 
 /** Narrows to UpdateEvent. */

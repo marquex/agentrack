@@ -16,7 +16,7 @@ import {
 import { AppLayout } from "@/components/layout/AppLayout";
 
 export function UsersPage() {
-  const { data: users, isLoading } = useUsers();
+  const { data: users, isLoading, error: usersError } = useUsers();
   const registerUser = useRegisterUser();
   const revokeUser = useRevokeUser();
   const regenerateToken = useRegenerateToken();
@@ -27,8 +27,9 @@ export function UsersPage() {
   const [showTokenDialog, setShowTokenDialog] = useState(false);
   const [tokenCopied, setTokenCopied] = useState(false);
 
-  // Revoke confirmation state
+  // Confirmation state keeps each operation's failure inside its dialog.
   const [revokeTarget, setRevokeTarget] = useState<string | null>(null);
+  const [regenerateTarget, setRegenerateTarget] = useState<string | null>(null);
 
   function handleRegister() {
     if (!newUserName.trim()) return;
@@ -53,6 +54,7 @@ export function UsersPage() {
   function handleRegenerate(name: string) {
     regenerateToken.mutate(name, {
       onSuccess: (result) => {
+        setRegenerateTarget(null);
         setNewToken(result.token);
         setShowTokenDialog(true);
       },
@@ -90,7 +92,10 @@ export function UsersPage() {
         {/* Register button */}
         <div className="flex items-center justify-end">
           <Button
-            onClick={() => setShowRegisterDialog(true)}
+            onClick={() => {
+              registerUser.reset();
+              setShowRegisterDialog(true);
+            }}
             className="gap-1.5"
           >
             <UserPlus className="h-4 w-4" />
@@ -101,6 +106,8 @@ export function UsersPage() {
         {/* User list */}
         {isLoading ? (
           <div className="py-10 text-center text-slate-400">Loading users...</div>
+        ) : usersError ? (
+          <div role="alert" className="py-10 text-center text-sm text-destructive">Could not load users: {usersError.message}</div>
         ) : !users || users.length === 0 ? (
           <div className="py-10 text-center">
             <p className="text-slate-500">No users registered yet.</p>
@@ -133,7 +140,10 @@ export function UsersPage() {
                     variant="outline"
                     size="sm"
                     className="gap-1"
-                    onClick={() => handleRegenerate(user.name)}
+                    onClick={() => {
+                      regenerateToken.reset();
+                      setRegenerateTarget(user.name);
+                    }}
                     disabled={regenerateToken.isPending}
                   >
                     <Key className="h-3.5 w-3.5" />
@@ -143,7 +153,10 @@ export function UsersPage() {
                     variant="outline"
                     size="sm"
                     className="gap-1 text-red-600 hover:bg-red-50 hover:text-red-700"
-                    onClick={() => setRevokeTarget(user.name)}
+                    onClick={() => {
+                      revokeUser.reset();
+                      setRevokeTarget(user.name);
+                    }}
                     disabled={revokeUser.isPending}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -175,6 +188,7 @@ export function UsersPage() {
                 autoFocus
               />
             </div>
+            {registerUser.error && <p role="alert" className="text-sm text-destructive">{registerUser.error.message}</p>}
             <DialogFooter>
               <Button
                 variant="outline"
@@ -187,6 +201,33 @@ export function UsersPage() {
                 disabled={!newUserName.trim() || registerUser.isPending}
               >
                 {registerUser.isPending ? "Registering..." : "Register"}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        {/* Regenerate Token Dialog */}
+        <Dialog
+          open={regenerateTarget !== null}
+          onOpenChange={(open) => {
+            if (!open) setRegenerateTarget(null);
+          }}
+        >
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Regenerate Token</DialogTitle>
+              <DialogDescription>
+                Generate a new token for <Badge variant="secondary">{regenerateTarget}</Badge>? The previous token will stop working.
+              </DialogDescription>
+            </DialogHeader>
+            {regenerateToken.error && <p role="alert" className="text-sm text-destructive">{regenerateToken.error.message}</p>}
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setRegenerateTarget(null)}>Cancel</Button>
+              <Button
+                onClick={() => regenerateTarget && handleRegenerate(regenerateTarget)}
+                disabled={regenerateToken.isPending}
+              >
+                {regenerateToken.isPending ? "Regenerating..." : "Regenerate Token"}
               </Button>
             </DialogFooter>
           </DialogContent>
@@ -241,6 +282,7 @@ export function UsersPage() {
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>
+              {revokeUser.error && <p role="alert" className="text-sm text-destructive">{revokeUser.error.message}</p>}
               <Button
                 variant="outline"
                 onClick={() => setRevokeTarget(null)}

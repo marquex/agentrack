@@ -24,15 +24,12 @@ describe("Tracker", () => {
       const tracker = new Tracker(testDir);
       await tracker.init();
 
-      try {
-        await tracker.view("missing12345");
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_FOUND");
-        expect(e.exitCode).toBe(5);
-      }
+      const err = await tracker.view("missing12345");
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_FOUND");
+      expect(e.exitCode).toBe(5);
+
     });
 
     test("ISSUE_MISSING has exitCode 6", async () => {
@@ -44,15 +41,12 @@ describe("Tracker", () => {
         const issuePath = join(testDir, ".agentrack", "issues", `${created.id}.json`);
         unlinkSync(issuePath);
 
-        try {
-          await tracker.view(created.id);
-          expect(true).toBe(false);
-        } catch (err) {
-          expect(err).toBeInstanceOf(AgentrackError);
-          const e = err as AgentrackError;
-          expect(e.result).toBe("ISSUE_MISSING");
-          expect(e.exitCode).toBe(6);
-        }
+        const err = await tracker.view(created.id);
+        expect(err).toBeInstanceOf(AgentrackError);
+        const e = err as AgentrackError;
+        expect(e.result).toBe("ISSUE_MISSING");
+        expect(e.exitCode).toBe(6);
+
       }
     });
 
@@ -62,15 +56,12 @@ describe("Tracker", () => {
 
       const created = await tracker.create({ title: "Test" });
       if ("id" in created) {
-        try {
-          await tracker.update(created.id, {});
-          expect(true).toBe(false);
-        } catch (err) {
-          expect(err).toBeInstanceOf(AgentrackError);
-          const e = err as AgentrackError;
-          expect(e.result).toBe("INVALID_PARAMS");
-          expect(e.exitCode).toBe(10);
-        }
+        const err = await tracker.update(created.id, {});
+        expect(err).toBeInstanceOf(AgentrackError);
+        const e = err as AgentrackError;
+        expect(e.result).toBe("INVALID_PARAMS");
+        expect(e.exitCode).toBe(10);
+
       }
     });
 
@@ -82,20 +73,17 @@ describe("Tracker", () => {
       mkdirSync(uninitDir, { recursive: true });
       const tracker = new Tracker(uninitDir);
 
-      try {
-        await tracker.create({ title: "Test" });
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_INITIALIZED");
-        expect(e.exitCode).toBe(1);
-      }
+      const err = await tracker.create({ title: "Test" });
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_INITIALIZED");
+      expect(e.exitCode).toBe(1);
+
 
       rmSync(uninitDir, { recursive: true, force: true });
     });
 
-    test("ISSUE_MISSING on update has exitCode 6", async () => {
+    test("update rejects invalid authoritative state when issue file is missing", async () => {
       const tracker = new Tracker(testDir);
       await tracker.init();
 
@@ -104,35 +92,35 @@ describe("Tracker", () => {
         const issuePath = join(testDir, ".agentrack", "issues", `${created.id}.json`);
         unlinkSync(issuePath);
 
-        try {
-          await tracker.update(created.id, { title: "New Title" });
-          expect(true).toBe(false);
-        } catch (err) {
-          expect(err).toBeInstanceOf(AgentrackError);
-          const e = err as AgentrackError;
-          expect(e.result).toBe("ISSUE_MISSING");
-          expect(e.exitCode).toBe(6);
-        }
+        const err = await tracker.update(created.id, { title: "New Title" });
+        expect(err).toBeInstanceOf(AgentrackError);
+        const e = err as AgentrackError;
+        expect(e.result).toBe("INVALID_STATE");
+        expect(e.exitCode).toBe(15);
+        expect(e.message).toContain(`missing issue files for indexed IDs [${created.id}]`);
+
       }
     });
 
-    test("HIERARCHY_CONSTRAINT has exitCode 12", async () => {
+    test("parent status update does not mutate or constrain child status", async () => {
       const tracker = new Tracker(testDir);
       await tracker.init();
 
       const parent = await tracker.create({ title: "Parent" });
       if (!("id" in parent)) throw new Error("Parent create failed");
-      await tracker.create({ title: "Child", parentId: parent.id, status: "in-progress" });
+      const child = await tracker.create({
+        title: "Child",
+        parentId: parent.id,
+        status: "in-progress",
+      });
+      if (!("id" in child)) throw new Error("Child create failed");
 
-      try {
-        await tracker.update(parent.id, { status: "done" });
-        expect(true).toBe(false);
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("HIERARCHY_CONSTRAINT");
-        expect(e.exitCode).toBe(12);
-      }
+      await tracker.update(parent.id, { status: "done" });
+
+      const parentView = await tracker.view(parent.id);
+      const childView = await tracker.view(child.id);
+      expect("status" in parentView && parentView.status).toBe("done");
+      expect("status" in childView && childView.status).toBe("in-progress");
     });
   });
 
@@ -188,13 +176,14 @@ describe("Tracker", () => {
         expect(view2.tags).toEqual(["test"]);
       }
 
-      // History — should have creation + initial update + our update
+      // History includes authoritative level assignment in addition to issue updates.
       const history = await tracker.history(id);
       if (Array.isArray(history)) {
-        expect(history).toHaveLength(3);
+        expect(history).toHaveLength(4);
         expect(history[0].type).toBe("creation");
-        expect(history[1].type).toBe("update");
+        expect(history[1].type).toBe("level-assigned");
         expect(history[2].type).toBe("update");
+        expect(history[3].type).toBe("update");
       }
     });
   });

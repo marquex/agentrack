@@ -1,14 +1,14 @@
 # Agentrack
 
-Agentrack is a lightweight issue tracker designed for AI agents and developers who work in git repositories. It stores issues as JSON files on a dedicated git branch, so your tracker data lives alongside your code without generating merge conflicts.
+Agentrack is a local-first issue tracker designed for developers and agents. Tracker data is stored as files and can be shared through Git; local writes and recorded sync observations do not guarantee that data has been published or is fresh on a remote.
 
 ## Why agentrack?
 
 Traditional issue trackers (Jira, GitHub Issues, Linear) are built around web interfaces and human workflows. Agentrack is different:
 
 - **File-backed** -- All data lives in JSON files. No database, no server, no infrastructure.
-- **Event-sourced** -- Every change is an immutable event. The current state of an issue is computed by replaying its event log, so you always have a full audit trail.
-- **Git-friendly** -- Issues are stored on a dedicated orphan branch (`_agentrack`) via git worktree. Push and pull with standard git commands. No merge conflicts with your code. Use `--branch` to run multiple independent trackers in the same repo.
+- **Event-based history** -- Issue state is computed by replaying its event log. Files can be edited or deleted, so history is not tamper-proof.
+- **Git-friendly** -- In Git repositories, tracker data can live on a dedicated worktree branch (`_agentrack`) separate from code. Push and pull are explicit Git operations; this separation avoids mixing tracker files into the ordinary code checkout, but does not guarantee conflict-free concurrent sync. Use `--branch` for independent tracker instances.
 - **Designed for AI agents** -- The CLI outputs JSON by default, making it easy for agents and scripts to parse. The JavaScript API gives full programmatic access.
 - **Zero infrastructure** -- `npm install agentrack` and you're done. No accounts, no hosting, no configuration servers.
 - **Multi-agent ready** -- Token-based authentication lets multiple agents (and humans) attribute their actions. Choose from open, read-only, or strict auth modes.
@@ -17,15 +17,15 @@ Traditional issue trackers (Jira, GitHub Issues, Linear) are built around web in
 
 ### Event sourcing
 
-Every action on an issue -- creating it, changing its status, adding a comment, linking a dependency -- is recorded as an immutable event. The current state is always computed by replaying the event log from start to finish. This means you never lose history, and you can always understand how an issue evolved.
+Issue state is computed by replaying its event log. Ordinary updates and comment operations append events, but files can be edited or hard-deleted; this history is not immutable or tamper-proof.
 
 ### Hierarchy and dependencies
 
-Issues can form parent-child trees via the `parentId` property, and they can declare dependencies via blockages. The hierarchy enforces status constraints: a parent can't be closed until its children are done, and starting work on a child automatically promotes the parent. Blockages prevent work from starting until blockers are resolved. See [Hierarchy and blockages](./hierarchy-and-blockages.md).
+Issues can form parent-child trees via the `parentId` property, and they can declare dependencies via blockages. Status changes affect only the named issue; hierarchy status is not cascaded. Blockages record dependencies but do not prevent manual status updates, and are resolved explicitly. Deletion is a hard delete and is rejected while children or blockage edges reference the issue. See [Hierarchy and blockages](./hierarchy-and-blockages.md).
 
 ### Git-native storage
 
-Instead of a database, agentrack stores everything in JSON files on a dedicated git branch. This means your issues are versioned, distributed, and synced alongside your code -- but without merge conflicts. See [Storing issues in git](./storing-issues-in-git.md).
+Instead of a database, agentrack stores tracker data in files. Git worktree storage can separate tracker files from code and can be pushed/pulled explicitly, but it does not provide distributed coordination or guarantee freshness. See [Storing issues in git](./storing-issues-in-git.md).
 
 ### Token-based auth
 
@@ -33,7 +33,7 @@ Multiple agents can register as users and attribute their actions via lightweigh
 
 ### Priority and impact scoring
 
-Issues have a priority from 1 (critical) to 5 (trivial). When listing or getting the next issue, agentrack sorts by priority, then by impact score (how many other issues depend on this one), then by age. This helps agents automatically pick the most important work. See [The issue object](./issue-object.md).
+Issues have a priority from 1 (critical) to 5 (trivial). The current `list` command supports issue filters; it does not offer a `next` recommendation command or reserve work. See [The issue object](./issue-object.md).
 
 ## Two ways to use it
 
@@ -71,7 +71,7 @@ agt init
 agt create "Set up CI pipeline" --status todo --tags "devops,infra"
 
 # 3. View all open issues
-agt list --status open
+agt list --status-category ready
 ```
 
 The equivalent in JavaScript:
@@ -86,24 +86,12 @@ const { id } = await tracker.create({
   status: "todo",
   tags: ["devops", "infra"],
 });
-const issues = await tracker.list({ status: "open" });
+const issues = await tracker.list({ statusCategory: "ready" });
 ```
 
 ## Status lifecycle
 
-Issues progress through five statuses:
-
-```
-idea --> todo --> in-progress --> done --> closed
-```
-
-- **idea** -- A thought or proposal, not yet committed to.
-- **todo** -- Accepted and planned, ready to be picked up.
-- **in-progress** -- Someone is actively working on it.
-- **done** -- Work is complete, awaiting review or verification.
-- **closed** -- Final state. Resolved, abandoned, or no longer relevant.
-
-The `--status open` filter matches everything except `closed`.
+Statuses are configurable names at each nesting level, grouped into `pending`, `ready`, and `closed` categories. Categories do not enforce transitions. `list --status` filters by an exact name and `list --status-category` filters by category; there is no special `open` status filter. See the [migration and compatibility guide](../migration-guide.md) for configuration examples.
 
 ## What's next?
 
@@ -114,3 +102,4 @@ The `--status open` filter matches everything except `closed`.
 - [Storing issues in git](./storing-issues-in-git.md) -- How agentrack uses git branches to store tracker data
 - [CLI reference](./cli-reference.md) -- Complete command documentation
 - [JavaScript reference](./javascript-reference.md) -- Tracker class methods and exported types
+- [Migration and compatibility guide](../migration-guide.md) -- Current compatibility and operational limits

@@ -205,7 +205,7 @@ test.describe("Phase 2 Validation", () => {
       expect(issue.description).toBe("This is a test description");
       expect(issue.status).toBe("in-progress");
       expect(issue.assignee).toBe("webapp-validator");
-      expect(issue.tags).toEqual(["test", "phase2", "full"]);
+      expect(issue.tags).toEqual(["e2e-seed", "test", "phase2", "full"]);
       expect(issue.priority).toBe(1);
     });
 
@@ -492,18 +492,8 @@ test.describe("Phase 2 Validation", () => {
 
       await gotoAndWaitForIssues(page);
 
-      // Status badges contain status text like "Idea", "Todo", etc.
-      // Use a locator that matches the Badge component output
-      const badgeTexts = ["Idea", "Todo", "In Progress", "Done", "Closed"];
-      let found = false;
-      for (const text of badgeTexts) {
-        const badge = page.locator("span").filter({ hasText: new RegExp(`^${text}$`) });
-        if (await badge.count() > 0) {
-          found = true;
-          break;
-        }
-      }
-      expect(found).toBe(true);
+      // StatusBadge exposes a stable accessible name in addition to its label.
+      await expect(page.getByLabel("Status: Todo").first()).toBeVisible();
     });
 
     test("displays priority indicators on issue rows", async ({ page }) => {
@@ -588,9 +578,11 @@ test.describe("Phase 2 Validation", () => {
       // Verify the expected status options are present
       const optionTexts = await options.allTextContents();
       const optionLabels = optionTexts.map((t) => t.trim());
-      expect(optionLabels).toContain("Done");
-      expect(optionLabels).toContain("Todo");
-      expect(optionLabels).toContain("Idea");
+      // Customizable statuses use their configured status values; category
+      // labels are exposed separately in the Category filter.
+      expect(optionLabels).toContain("done");
+      expect(optionLabels).toContain("todo");
+      expect(optionLabels).toContain("idea");
 
       // Close the dropdown by pressing Escape
       await page.keyboard.press("Escape");

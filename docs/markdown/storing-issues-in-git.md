@@ -1,6 +1,6 @@
 # Storing issues in git
 
-Agentrack stores all tracker data in a `.agentrack/` directory that lives on its own git branch, separate from your code. This approach gives you the benefits of git-based storage (version history, distributed sync, no server) without the downsides (merge conflicts with code changes, cluttering your working tree).
+In a Git repository, Agentrack stores tracker data in a worktree on a separate branch, apart from code files. This is Git-based storage, not a distributed coordination service: local writes are separate from push/pull, remote freshness can be unknown, and concurrent Git operations can fail. The behavior of plain-directory initialization outside Git differs.
 
 ## How it works
 
@@ -19,9 +19,10 @@ Your repo/
 ```
 
 This means:
-- **No merge conflicts** -- Issue files never conflict with code files because they live on different branches.
-- **Branch-independent access** -- You can read and write issues from any code branch.
-- **Standard git sync** -- Push and pull use regular git operations.
+- Tracker files are separated from ordinary code checkout files.
+- Tracker operations use a selected worktree/branch configuration.
+- Push and pull use Git operations and can fail; successful local writes do not establish remote publication or freshness.
+- Local transaction locks coordinate cooperating processes on the same local tracker, not independent hosts or non-cooperating writers.
 
 ## Custom branch names
 
@@ -173,7 +174,7 @@ See [The issue object](./issue-object.md) for the event sourcing model.
 
 ## Syncing with remote
 
-Since issues live on a git branch, you use standard git operations to sync between machines and team members. Agentrack provides two commands for this.
+Since issues live on a git branch, `agt push` and `agt pull` use Git to exchange tracker data. These are explicit sync operations, separate from local mutations; neither historical success nor local sync-status evidence guarantees current remote freshness.
 
 ### `agt push` -- Sync to remote
 
@@ -292,10 +293,19 @@ agt push
 
 # Agent 1: Pull to see updates
 agt pull
-agt list --status open
+agt list --status-category ready
 ```
 
-The worktree approach means agents can read and write concurrently without blocking each other, similar to how git handles concurrent edits on different branches.
+Separate worktrees do not imply conflict-free concurrent writes or distributed locking. Local transaction coordination applies only to cooperating processes sharing the local tracker; independent machines still need explicit Git sync and can encounter ordinary Git failures.
+
+### Exact coordination and conflict boundaries
+
+- Pull and push are explicit Git commands; local tracker operations do not automatically synchronize. The local lock coordinates library operations that use the same tracker lock. Git commands run directly by a user or another tool do not take that lock and may race with library reads, writes, pull, or push. A direct Git commit made in the tracker worktree can be published by a later `agt push`; this is observed behavior, not an endorsement of concurrent external edits.
+- Git may reject a pull when the local tracker worktree has an uncommitted edit to a file changed remotely. In a disposable two-clone test, the command returned `PULL_FAILED` and preserved the local dirty issue file. This does not guarantee every dirty-worktree combination is rejected or preserved identically: Git's result depends on the files and operation.
+- Ordinary Git conflict handling is not semantic validation or merge. Two clones can each accept a valid relationship change while their combined graph would contain a cycle. The characterization fixture's overlapping `dependencies.json` edits caused Git pull to fail; that demonstrates a Git-level conflict, not a general promise that cross-clone invalid relationships will always be detected. Do not treat successful Git reconciliation as proof that the combined tracker satisfies semantic constraints.
+- Sync failures are surfaced, but this library does not add a semantic merge, automatic conflict repair, distributed lock, or freshness guarantee. Resolve Git conflicts deliberately and validate tracker data before relying on combined cross-clone changes. Preserve both sides when resolving.
+
+`agt sync-status` reads local observations only and never contacts the remote. Its reported freshness is always `unknown`; use Git operation results rather than treating this display as a live check. See the [migration and compatibility guide](../migration-guide.md#local-writes-git-publication-and-freshness).
 
 ## See also
 

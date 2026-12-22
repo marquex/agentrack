@@ -5,6 +5,12 @@ import { join } from "node:path";
 import { AgentrackError } from "../../../src/core/errors";
 import { Tracker } from "../../../src/core/tracker";
 
+async function returnedError(result: Promise<unknown>): Promise<AgentrackError> {
+  const value = await result;
+  if (value instanceof AgentrackError) return value;
+  throw new Error("Expected a returned AgentrackError");
+}
+
 describe("Tracker", () => {
   let testDir: string;
 
@@ -42,15 +48,7 @@ describe("Tracker", () => {
     });
 
     test("add comment to non-existent issue throws NOT_FOUND", async () => {
-      try {
-        await tracker.commentsAdd("missing12345", { content: "Hello" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_FOUND");
-        expect(e.exitCode).toBe(5);
-      }
+      expect((await returnedError(tracker.commentsAdd("missing12345", { content: "Hello" }))).result).toBe("NOT_FOUND");
     });
 
     test("update comment appends comment-update event", async () => {
@@ -92,15 +90,8 @@ describe("Tracker", () => {
       const created = await tracker.create({ title: "Comment Test" });
       if (!("id" in created)) throw new Error("Create failed");
 
-      try {
-        await tracker.commentsUpdate(created.id, "fake000000", { content: "Nope" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("COMMENT_NOT_FOUND");
-        expect(e.exitCode).toBe(7);
-      }
+      const error = await returnedError(tracker.commentsUpdate(created.id, "fake000000", { content: "Nope" }));
+      expect(error).toMatchObject({ result: "COMMENT_NOT_FOUND", exitCode: 7 });
     });
 
     test("update deleted comment throws COMMENT_NOT_FOUND", async () => {
@@ -112,14 +103,7 @@ describe("Tracker", () => {
 
       await tracker.commentsDelete(created.id, addResult.commentId);
 
-      try {
-        await tracker.commentsUpdate(created.id, addResult.commentId, { content: "Nope" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("COMMENT_NOT_FOUND");
-      }
+      expect((await returnedError(tracker.commentsUpdate(created.id, addResult.commentId, { content: "Nope" }))).result).toBe("COMMENT_NOT_FOUND");
     });
 
     test("delete comment excludes it from commentsList", async () => {
@@ -142,15 +126,7 @@ describe("Tracker", () => {
       const created = await tracker.create({ title: "Comment Test" });
       if (!("id" in created)) throw new Error("Create failed");
 
-      try {
-        await tracker.commentsDelete(created.id, "fake000000");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("COMMENT_NOT_FOUND");
-        expect(e.exitCode).toBe(7);
-      }
+      expect((await returnedError(tracker.commentsDelete(created.id, "fake000000"))).result).toBe("COMMENT_NOT_FOUND");
     });
 
     test("double delete throws COMMENT_NOT_FOUND on second delete", async () => {
@@ -162,14 +138,7 @@ describe("Tracker", () => {
 
       await tracker.commentsDelete(created.id, addResult.commentId);
 
-      try {
-        await tracker.commentsDelete(created.id, addResult.commentId);
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("COMMENT_NOT_FOUND");
-      }
+      expect((await returnedError(tracker.commentsDelete(created.id, addResult.commentId))).result).toBe("COMMENT_NOT_FOUND");
     });
 
     test("comments list returns comments in creation order", async () => {
@@ -216,16 +185,8 @@ describe("Tracker", () => {
       }
     });
 
-    test("comments on non-existent issue throws NOT_FOUND", async () => {
-      try {
-        await tracker.commentsList("missing12345");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_FOUND");
-        expect(e.exitCode).toBe(5);
-      }
+    test("comments on non-existent issue returns NOT_FOUND", async () => {
+      expect((await returnedError(tracker.commentsList("missing12345"))).result).toBe("NOT_FOUND");
     });
 
     test("comments on missing file throws ISSUE_MISSING", async () => {
@@ -235,30 +196,16 @@ describe("Tracker", () => {
       const issuePath = join(testDir, ".agentrack", "issues", `${created.id}.json`);
       unlinkSync(issuePath);
 
-      try {
-        await tracker.commentsList(created.id);
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("ISSUE_MISSING");
-        expect(e.exitCode).toBe(6);
-      }
+      const error = await returnedError(tracker.commentsList(created.id));
+      expect(error).toMatchObject({ result: "ISSUE_MISSING", exitCode: 6 });
     });
 
     test("COMMENT_NOT_FOUND has exitCode 7", async () => {
       const created = await tracker.create({ title: "Test" });
       if (!("id" in created)) throw new Error("Create failed");
 
-      try {
-        await tracker.commentsUpdate(created.id, "fake000000", { content: "Nope" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("COMMENT_NOT_FOUND");
-        expect(e.exitCode).toBe(7);
-      }
+      const error = await returnedError(tracker.commentsUpdate(created.id, "fake000000", { content: "Nope" }));
+      expect(error).toMatchObject({ result: "COMMENT_NOT_FOUND", exitCode: 7 });
     });
 
     test("commentsAdd uses author param when provided", async () => {
@@ -307,15 +254,11 @@ describe("Tracker", () => {
       );
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.commentsAdd("missing12345", { content: "Hello" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_INITIALIZED");
-        expect(e.exitCode).toBe(1);
-      }
+      const err = await uninitTracker.commentsAdd("missing12345", { content: "Hello" });
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_INITIALIZED");
+      expect(e.exitCode).toBe(1);
       rmSync(uninitDir, { recursive: true, force: true });
     });
 
@@ -326,14 +269,10 @@ describe("Tracker", () => {
       );
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.commentsUpdate("missing12345", "fake000000", { content: "Hello" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_INITIALIZED");
-      }
+      const err = await uninitTracker.commentsUpdate("missing12345", "fake000000", { content: "Hello" });
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_INITIALIZED");
       rmSync(uninitDir, { recursive: true, force: true });
     });
 
@@ -344,14 +283,10 @@ describe("Tracker", () => {
       );
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.commentsDelete("missing12345", "fake000000");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_INITIALIZED");
-      }
+      const err = await uninitTracker.commentsDelete("missing12345", "fake000000");
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_INITIALIZED");
       rmSync(uninitDir, { recursive: true, force: true });
     });
 
@@ -362,18 +297,14 @@ describe("Tracker", () => {
       );
       mkdirSync(uninitDir, { recursive: true });
       const uninitTracker = new Tracker(uninitDir);
-      try {
-        await uninitTracker.commentsList("missing12345");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_INITIALIZED");
-      }
+      const err = await uninitTracker.commentsList("missing12345");
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_INITIALIZED");
       rmSync(uninitDir, { recursive: true, force: true });
     });
 
-    test("commentsUpdate throws ISSUE_MISSING when file is deleted", async () => {
+    test("commentsUpdate rejects invalid authoritative state when file is deleted", async () => {
       const created = await tracker.create({ title: "Comment Test" });
       if (!("id" in created)) throw new Error("Create failed");
 
@@ -384,18 +315,15 @@ describe("Tracker", () => {
       const issuePath = join(testDir, ".agentrack", "issues", `${created.id}.json`);
       unlinkSync(issuePath);
 
-      try {
-        await tracker.commentsUpdate(created.id, addResult.commentId, { content: "Updated" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("ISSUE_MISSING");
-        expect(e.exitCode).toBe(6);
-      }
+      const err = await tracker.commentsUpdate(created.id, addResult.commentId, { content: "Updated" });
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("INVALID_STATE");
+      expect(e.exitCode).toBe(15);
+      expect(e.message).toContain(`missing issue files for indexed IDs [${created.id}]`);
     });
 
-    test("commentsDelete throws ISSUE_MISSING when file is deleted", async () => {
+    test("commentsDelete rejects invalid authoritative state when file is deleted", async () => {
       const created = await tracker.create({ title: "Comment Test" });
       if (!("id" in created)) throw new Error("Create failed");
 
@@ -406,49 +334,34 @@ describe("Tracker", () => {
       const issuePath = join(testDir, ".agentrack", "issues", `${created.id}.json`);
       unlinkSync(issuePath);
 
-      try {
-        await tracker.commentsDelete(created.id, addResult.commentId);
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("ISSUE_MISSING");
-        expect(e.exitCode).toBe(6);
-      }
+      const err = await tracker.commentsDelete(created.id, addResult.commentId);
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("INVALID_STATE");
+      expect(e.exitCode).toBe(15);
+      expect(e.message).toContain(`missing issue files for indexed IDs [${created.id}]`);
     });
 
     test("commentsAdd throws NOT_FOUND for issue in index but missing file", async () => {
       // This tests the findEntry returning null path
-      try {
-        await tracker.commentsAdd("missing12345", { content: "Hello" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_FOUND");
-      }
+      const err = await tracker.commentsAdd("missing12345", { content: "Hello" });
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_FOUND");
     });
 
     test("commentsDelete on non-existent issue throws NOT_FOUND", async () => {
-      try {
-        await tracker.commentsDelete("missing12345", "fake000000");
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_FOUND");
-      }
+      const err = await tracker.commentsDelete("missing12345", "fake000000");
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_FOUND");
     });
 
     test("commentsUpdate on non-existent issue throws NOT_FOUND", async () => {
-      try {
-        await tracker.commentsUpdate("missing12345", "fake000000", { content: "Hello" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_FOUND");
-      }
+      const err = await tracker.commentsUpdate("missing12345", "fake000000", { content: "Hello" });
+      expect(err).toBeInstanceOf(AgentrackError);
+      const e = err as AgentrackError;
+      expect(e.result).toBe("NOT_FOUND");
     });
   });
 });

@@ -2,18 +2,20 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { useIssues } from "@/hooks/use-issues";
 import { ChevronRight, ChevronDown } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { StatusBadge } from "@/components/shared/StatusBadge";
 import type { Issue } from "@/types";
+import { levelName, useConfig } from "@/hooks/use-config";
 
 interface IssueTreeProps {
   issues: Issue[];
 }
 
 export function IssueTree({ issues }: IssueTreeProps) {
+  const { data: config } = useConfig();
   return (
     <div className="divide-y rounded-lg border bg-white">
       {issues.map((issue) => (
-        <IssueTreeRow key={issue.id} issue={issue} depth={0} />
+        <IssueTreeRow key={issue.id} issue={issue} depth={0} config={config} />
       ))}
     </div>
   );
@@ -22,9 +24,10 @@ export function IssueTree({ issues }: IssueTreeProps) {
 interface IssueTreeRowProps {
   issue: Issue;
   depth: number;
+  config?: import("@/types").ConfigFile;
 }
 
-function IssueTreeRow({ issue, depth }: IssueTreeRowProps) {
+function IssueTreeRow({ issue, depth, config }: IssueTreeRowProps) {
   const [expanded, setExpanded] = useState(false);
 
   // Always query children by parentId, but keep the query disabled while
@@ -67,11 +70,12 @@ function IssueTreeRow({ issue, depth }: IssueTreeRowProps) {
           {/* Title */}
           <span className="flex-1 truncate text-sm text-slate-900 font-medium">
             {issue.title}
+            <span className="ml-2 text-xs font-normal text-slate-400">{levelName(config, depth)}</span>
           </span>
 
           {/* Status */}
           <span className="shrink-0" onClick={(e) => e.preventDefault()}>
-            <StatusBadgeMini status={issue.status} />
+            <StatusBadge status={issue.status} />
           </span>
 
           {/* Priority */}
@@ -106,31 +110,8 @@ function IssueTreeRow({ issue, depth }: IssueTreeRowProps) {
       {/* Children */}
       {hasChildren &&
         children.map((child) => (
-          <IssueTreeRow key={child.id} issue={child} depth={depth + 1} />
+          <IssueTreeRow key={child.id} issue={child} depth={depth + 1} config={config} />
         ))}
     </>
-  );
-}
-
-const statusColors: Record<string, string> = {
-  idea: "bg-gray-100 text-gray-700",
-  todo: "bg-blue-100 text-blue-700",
-  "in-progress": "bg-amber-100 text-amber-700",
-  done: "bg-green-100 text-green-700",
-  closed: "bg-red-100 text-red-700",
-};
-
-function StatusBadgeMini({ status }: { status: string }) {
-  return (
-    <span
-      className={cn(
-        "inline-flex rounded-md px-2 py-0.5 text-xs font-medium",
-        statusColors[status] || "bg-gray-100 text-gray-700"
-      )}
-    >
-      {status === "in-progress"
-        ? "In Progress"
-        : status.charAt(0).toUpperCase() + status.slice(1)}
-    </span>
   );
 }

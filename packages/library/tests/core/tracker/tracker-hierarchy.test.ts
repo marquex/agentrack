@@ -5,6 +5,12 @@ import { join } from "node:path";
 import { AgentrackError } from "../../../src/core/errors";
 import { Tracker } from "../../../src/core/tracker";
 
+async function returnedError(result: Promise<unknown>): Promise<AgentrackError> {
+  const value = await result;
+  if (value instanceof AgentrackError) return value;
+  throw new Error("Expected a returned AgentrackError");
+}
+
 describe("Tracker", () => {
   let testDir: string;
 
@@ -47,32 +53,22 @@ describe("Tracker", () => {
       }
     });
 
-    test("creates issue under non-existent parent — NOT_FOUND", async () => {
-      try {
-        await tracker.create({ title: "Child", parentId: "missing12345" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_FOUND");
-        expect(e.message).toBe("Parent issue `missing12345` not found in index.");
-        expect(e.exitCode).toBe(5);
-      }
+    test("returns NOT_FOUND when parent issue does not exist", async () => {
+      const result = await tracker.create({ title: "Child", parentId: "missing12345" });
+      expect(result).toBeInstanceOf(AgentrackError);
+      expect(result).toMatchObject({
+        result: "NOT_FOUND",
+        message: "Parent issue `missing12345` not found in index.",
+        exitCode: 5,
+      });
     });
 
-    test("creates issue under closed parent — HIERARCHY_CONSTRAINT", async () => {
+    test("creates issue under closed parent without status side effects", async () => {
       const parent = await tracker.create({ title: "Parent", status: "closed" });
       if (!("id" in parent)) throw new Error("Parent create failed");
 
-      try {
-        await tracker.create({ title: "Child", parentId: parent.id });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("HIERARCHY_CONSTRAINT");
-        expect(e.exitCode).toBe(12);
-      }
+      const child = await tracker.create({ title: "Child", parentId: parent.id });
+      expect("id" in child).toBe(true);
     });
 
     test("creates issue under done parent — allowed", async () => {
@@ -96,20 +92,15 @@ describe("Tracker", () => {
       await tracker.init();
     });
 
-    test("parent → done with in-progress child — HIERARCHY_CONSTRAINT", async () => {
+    test("parent can be completed while child remains in progress", async () => {
       const parent = await tracker.create({ title: "Parent" });
       if (!("id" in parent)) throw new Error("Parent create failed");
-      await tracker.create({ title: "Child", parentId: parent.id, status: "in-progress" });
-
-      try {
-        await tracker.update(parent.id, { status: "done" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("HIERARCHY_CONSTRAINT");
-        expect(e.exitCode).toBe(12);
-      }
+      const child = await tracker.create({ title: "Child", parentId: parent.id, status: "in-progress" });
+      if (!("id" in child)) throw new Error("Child create failed");
+      const historyBefore = await tracker.history(child.id);
+      expect((await tracker.update(parent.id, { status: "done" })).result).toBe("OK");
+      expect((await tracker.view(child.id)).status).toBe("in-progress");
+      expect(await tracker.history(child.id)).toEqual(historyBefore);
     });
 
     test("parent → done with all children done/closed — OK", async () => {
@@ -122,52 +113,27 @@ describe("Tracker", () => {
       expect(result).toEqual({ result: "OK" });
     });
 
-    test("parent → closed with done children — children auto-closed", async () => {
+    test("closing parent leaves completed child unchanged", async () => {
       const parent = await tracker.create({ title: "Parent", status: "done" });
       if (!("id" in parent)) throw new Error("Parent create failed");
       const child = await tracker.create({ title: "Child", parentId: parent.id, status: "done" });
       if (!("id" in child)) throw new Error("Child create failed");
 
+      const childHistoryBefore = await tracker.history(child.id);
       await tracker.update(parent.id, { status: "closed" });
-
-      // Verify child was auto-closed
-      const childView = await tracker.view(child.id);
-      if ("status" in childView) {
-        expect(childView.status).toBe("closed");
-      }
-
-      // Verify system event in child's history
-      const history = await tracker.history(child.id);
-      if (Array.isArray(history)) {
-        const lastEvent = history[history.length - 1];
-        expect(lastEvent.type).toBe("update");
-        if (lastEvent.type === "update") {
-          expect(lastEvent.author).toBe("system");
-          expect(lastEvent.content.status).toBe("closed");
-          expect(lastEvent.content.reason).toBe("auto-closed: parent closed");
-        }
-      }
-
-      // Verify index reflects child in closed array
-      const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
-      expect(index.open).toHaveLength(0);
-      expect(index.closed).toHaveLength(2);
+      expect((await tracker.view(child.id)).status).toBe("done");
+      expect(await tracker.history(child.id)).toEqual(childHistoryBefore);
     });
 
-    test("parent → closed with in-progress child — HIERARCHY_CONSTRAINT", async () => {
+    test("parent can close while child remains in progress", async () => {
       const parent = await tracker.create({ title: "Parent" });
       if (!("id" in parent)) throw new Error("Parent create failed");
-      await tracker.create({ title: "Child", parentId: parent.id, status: "in-progress" });
-
-      try {
-        await tracker.update(parent.id, { status: "closed" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("HIERARCHY_CONSTRAINT");
-        expect(e.exitCode).toBe(12);
-      }
+      const child = await tracker.create({ title: "Child", parentId: parent.id, status: "in-progress" });
+      if (!("id" in child)) throw new Error("Child create failed");
+      const childHistory = await tracker.history(child.id);
+      expect((await tracker.update(parent.id, { status: "closed" })).result).toBe("OK");
+      expect((await tracker.view(child.id)).status).toBe("in-progress");
+      expect(await tracker.history(child.id)).toEqual(childHistory);
     });
 
     test("parent → closed with already-closed children — no double-close event", async () => {
@@ -189,7 +155,7 @@ describe("Tracker", () => {
       }
     });
 
-    test("parent → closed with mix of done and closed children — only done auto-closed", async () => {
+    test("closing parent leaves children in their existing statuses", async () => {
       const parent = await tracker.create({ title: "Parent", status: "done" });
       if (!("id" in parent)) throw new Error("Parent create failed");
       const doneChild = await tracker.create({
@@ -211,11 +177,8 @@ describe("Tracker", () => {
 
       await tracker.update(parent.id, { status: "closed" });
 
-      // Done child should be auto-closed
-      const doneView = await tracker.view(doneChild.id);
-      if ("status" in doneView) {
-        expect(doneView.status).toBe("closed");
-      }
+      // Status updates do not cascade to children.
+      expect((await tracker.view(doneChild.id)).status).toBe("done");
 
       // Closed child should NOT get extra event
       const closedHistoryAfter = await tracker.history(closedChild.id);
@@ -224,7 +187,7 @@ describe("Tracker", () => {
       }
     });
 
-    test("recursive cascade: grandchild also auto-closed", async () => {
+    test("closing ancestor does not cascade through descendants", async () => {
       const grandparent = await tracker.create({ title: "Grandparent", status: "done" });
       if (!("id" in grandparent)) throw new Error("Grandparent create failed");
       const parent = await tracker.create({
@@ -242,22 +205,8 @@ describe("Tracker", () => {
 
       await tracker.update(grandparent.id, { status: "closed" });
 
-      // Parent should be auto-closed
-      const parentView = await tracker.view(parent.id);
-      if ("status" in parentView) {
-        expect(parentView.status).toBe("closed");
-      }
-
-      // Grandchild should be auto-closed recursively
-      const grandchildView = await tracker.view(grandchild.id);
-      if ("status" in grandchildView) {
-        expect(grandchildView.status).toBe("closed");
-      }
-
-      // Verify all in closed array
-      const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
-      expect(index.open).toHaveLength(0);
-      expect(index.closed).toHaveLength(3);
+      expect((await tracker.view(parent.id)).status).toBe("done");
+      expect((await tracker.view(grandchild.id)).status).toBe("done");
     });
   });
 
@@ -269,30 +218,17 @@ describe("Tracker", () => {
       await tracker.init();
     });
 
-    test("child → in-progress when parent is idea — parent auto-promoted", async () => {
+    test("child status change does not promote parent", async () => {
       const parent = await tracker.create({ title: "Parent", status: "idea" });
       if (!("id" in parent)) throw new Error("Parent create failed");
       const child = await tracker.create({ title: "Child", parentId: parent.id, status: "todo" });
       if (!("id" in child)) throw new Error("Child create failed");
+      const parentHistoryBefore = await tracker.history(parent.id);
 
       await tracker.update(child.id, { status: "in-progress" });
 
-      const parentView = await tracker.view(parent.id);
-      if ("status" in parentView) {
-        expect(parentView.status).toBe("in-progress");
-      }
-
-      // Verify system event in parent's history
-      const history = await tracker.history(parent.id);
-      if (Array.isArray(history)) {
-        const lastEvent = history[history.length - 1];
-        expect(lastEvent.type).toBe("update");
-        if (lastEvent.type === "update") {
-          expect(lastEvent.author).toBe("system");
-          expect(lastEvent.content.status).toBe("in-progress");
-          expect(lastEvent.content.reason).toBe("auto-promoted to 'in-progress': child advanced to 'in-progress'");
-        }
-      }
+      expect((await tracker.view(parent.id)).status).toBe("idea");
+      expect(await tracker.history(parent.id)).toEqual(parentHistoryBefore);
     });
 
     test("child → done when parent is in-progress — parent stays at in-progress (cap)", async () => {
@@ -319,7 +255,7 @@ describe("Tracker", () => {
       }
     });
 
-    test("multi-level: grandchild → done → child promoted → parent promoted", async () => {
+    test("grandchild status change does not promote ancestors", async () => {
       const grandparent = await tracker.create({ title: "Grandparent", status: "idea" });
       if (!("id" in grandparent)) throw new Error("Grandparent create failed");
       const parent = await tracker.create({
@@ -337,17 +273,8 @@ describe("Tracker", () => {
 
       await tracker.update(grandchild.id, { status: "done" });
 
-      // Parent should be auto-promoted to in-progress (capped)
-      const parentView = await tracker.view(parent.id);
-      if ("status" in parentView) {
-        expect(parentView.status).toBe("in-progress");
-      }
-
-      // Grandparent should be auto-promoted to in-progress (capped)
-      const grandparentView = await tracker.view(grandparent.id);
-      if ("status" in grandparentView) {
-        expect(grandparentView.status).toBe("in-progress");
-      }
+      expect((await tracker.view(parent.id)).status).toBe("idea");
+      expect((await tracker.view(grandparent.id)).status).toBe("idea");
     });
 
     test("child → done when parent already done — no promotion", async () => {
@@ -422,7 +349,7 @@ describe("Tracker", () => {
       }
     });
 
-    test("update parentId to closed parent — HIERARCHY_CONSTRAINT", async () => {
+    test("reparenting under closed parent is permitted", async () => {
       const oldParent = await tracker.create({ title: "Old Parent" });
       if (!("id" in oldParent)) throw new Error("Old parent create failed");
       const newParent = await tracker.create({ title: "New Parent", status: "closed" });
@@ -430,52 +357,57 @@ describe("Tracker", () => {
       const child = await tracker.create({ title: "Child", parentId: oldParent.id });
       if (!("id" in child)) throw new Error("Child create failed");
 
-      try {
-        await tracker.update(child.id, { parentId: newParent.id });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("HIERARCHY_CONSTRAINT");
-        expect(e.exitCode).toBe(12);
-      }
+      await tracker.update(child.id, { parentId: newParent.id });
+      expect((await tracker.view(child.id)).parentId).toBe(newParent.id);
+    });
+
+    test("rejects self-parenting and descendant-parenting without writes", async () => {
+      const root = await tracker.create({ title: "Root" });
+      if (!("id" in root)) throw new Error("Root create failed");
+      const child = await tracker.create({ title: "Child", parentId: root.id });
+      if (!("id" in child)) throw new Error("Child create failed");
+      const grandchild = await tracker.create({ title: "Grandchild", parentId: child.id });
+      if (!("id" in grandchild)) throw new Error("Grandchild create failed");
+      const rootHistory = await tracker.history(root.id);
+      const indexBefore = readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8");
+
+      expect(await returnedError(tracker.update(root.id, { parentId: root.id }))).toMatchObject({
+        result: "HIERARCHY_CONSTRAINT",
+      });
+      expect(await returnedError(tracker.update(root.id, { parentId: grandchild.id }))).toMatchObject({
+        result: "HIERARCHY_CONSTRAINT",
+      });
+
+      expect(await tracker.history(root.id)).toEqual(rootHistory);
+      expect(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8")).toBe(indexBefore);
+      expect((await tracker.view(root.id)).parentId).toBeNull();
+      expect((await tracker.view(child.id)).parentId).toBe(root.id);
+      expect((await tracker.view(grandchild.id)).parentId).toBe(child.id);
     });
 
     test("update parentId to non-existent parent — NOT_FOUND", async () => {
       const child = await tracker.create({ title: "Child" });
       if (!("id" in child)) throw new Error("Child create failed");
 
-      try {
-        await tracker.update(child.id, { parentId: "missing12345" });
-        expect.unreachable("Should have thrown");
-      } catch (err) {
-        expect(err).toBeInstanceOf(AgentrackError);
-        const e = err as AgentrackError;
-        expect(e.result).toBe("NOT_FOUND");
-        expect(e.exitCode).toBe(5);
-      }
+      const result = await tracker.update(child.id, { parentId: "missing12345" });
+      expect(result).toBeInstanceOf(AgentrackError);
+      expect(result).toMatchObject({ result: "NOT_FOUND", exitCode: 5 });
     });
 
-    test("detach (parentId = null) — removed from childrenOf", async () => {
+    test("detach of a non-root issue is rejected to preserve depth", async () => {
       const parent = await tracker.create({ title: "Parent" });
       if (!("id" in parent)) throw new Error("Parent create failed");
       const child = await tracker.create({ title: "Child", parentId: parent.id });
       if (!("id" in child)) throw new Error("Child create failed");
 
-      await tracker.update(child.id, { parentId: null });
-
-      // Verify childrenOf updated
+      expect((await returnedError(tracker.update(child.id, { parentId: null }))).result).toBe("HIERARCHY_CONSTRAINT");
       const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
-      expect(index.childrenOf[parent.id]).toBeUndefined();
-
-      // Verify child's parentId is null
+      expect(index.childrenOf[parent.id]).toEqual([child.id]);
       const childView = await tracker.view(child.id);
-      if ("parentId" in childView) {
-        expect(childView.parentId).toBeNull();
-      }
+      if ("parentId" in childView) expect(childView.parentId).toBe(parent.id);
     });
 
-    test("reparent with upward constraint — parent auto-promoted", async () => {
+    test("reparenting does not promote new parent", async () => {
       const oldParent = await tracker.create({ title: "Old Parent", status: "done" });
       if (!("id" in oldParent)) throw new Error("Old parent create failed");
       const newParent = await tracker.create({ title: "New Parent", status: "todo" });
@@ -486,28 +418,15 @@ describe("Tracker", () => {
         status: "done",
       });
       if (!("id" in child)) throw new Error("Child create failed");
+      const newParentHistoryBefore = await tracker.history(newParent.id);
 
       await tracker.update(child.id, { parentId: newParent.id });
 
-      // New parent should be auto-promoted to in-progress (capped)
-      const newParentView = await tracker.view(newParent.id);
-      if ("status" in newParentView) {
-        expect(newParentView.status).toBe("in-progress");
-      }
-
-      // Verify system event in new parent's history
-      const history = await tracker.history(newParent.id);
-      if (Array.isArray(history)) {
-        const lastEvent = history[history.length - 1];
-        expect(lastEvent.type).toBe("update");
-        if (lastEvent.type === "update") {
-          expect(lastEvent.author).toBe("system");
-          expect(lastEvent.content.status).toBe("in-progress");
-        }
-      }
+      expect((await tracker.view(newParent.id)).status).toBe("todo");
+      expect(await tracker.history(newParent.id)).toEqual(newParentHistoryBefore);
     });
 
-    test("reparent from null (root) to parent — childrenOf updated", async () => {
+    test("reparenting a root under a parent is rejected because it changes depth", async () => {
       const parent = await tracker.create({ title: "Parent" });
       if (!("id" in parent)) throw new Error("Parent create failed");
       const child = await tracker.create({ title: "Orphan" });
@@ -519,17 +438,11 @@ describe("Tracker", () => {
         expect(childViewBefore.parentId).toBeNull();
       }
 
-      await tracker.update(child.id, { parentId: parent.id });
-
-      // Verify childrenOf updated
+      expect((await returnedError(tracker.update(child.id, { parentId: parent.id }))).result).toBe("HIERARCHY_CONSTRAINT");
       const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
-      expect(index.childrenOf[parent.id]).toEqual([child.id]);
-
-      // Verify child's parentId
+      expect(index.childrenOf[parent.id]).toBeUndefined();
       const childViewAfter = await tracker.view(child.id);
-      if ("parentId" in childViewAfter) {
-        expect(childViewAfter.parentId).toBe(parent.id);
-      }
+      if ("parentId" in childViewAfter) expect(childViewAfter.parentId).toBeNull();
     });
 
     test("parentId update to same value — no changes", async () => {
@@ -556,5 +469,23 @@ describe("Tracker", () => {
       const index = JSON.parse(readFileSync(join(testDir, ".agentrack", "index.json"), "utf-8"));
       expect(index.childrenOf[parent.id]).toEqual([child.id]);
     });
+  });
+
+  test("status and hierarchy mutations affect only the targeted issue", async () => {
+    const tracker = new Tracker(testDir);
+    await tracker.init();
+    const parent = await tracker.create({ title: "Parent", status: "idea" });
+    const child = await tracker.create({ title: "Child", parentId: parent.id, status: "todo" });
+    if (!("id" in parent) || !("id" in child)) throw new Error("Create failed");
+    const parentHistory = await tracker.history(parent.id);
+    const parentUpdatedAt = (await tracker.view(parent.id)).updatedAt;
+    await tracker.update(child.id, { status: "done" });
+    expect((await tracker.view(parent.id)).status).toBe("idea");
+    expect((await tracker.view(parent.id)).updatedAt).toBe(parentUpdatedAt);
+    expect(await tracker.history(parent.id)).toEqual(parentHistory);
+    await tracker.update(parent.id, { status: "closed" });
+    expect((await tracker.view(child.id)).status).toBe("done");
+    const anotherChild = await tracker.create({ title: "Another child", parentId: parent.id });
+    expect("id" in anotherChild).toBe(true);
   });
 });

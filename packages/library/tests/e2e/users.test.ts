@@ -47,14 +47,18 @@ describe("E2E: users", () => {
 
       const result = await runAgt(["users", "register", "alice"], dir);
 
-      const parsed = parseJson(result.stdout);
+      expect(result.exitCode).toBe(8);
+      expect(result.stdout).toBe("");
+      const parsed = parseJson(result.stderr);
       expect(parsed.result).toBe("USER_ALREADY_EXISTS");
     });
 
     test('rejects "anonymous" as reserved name', async () => {
       const result = await runAgt(["users", "register", "anonymous"], dir);
 
-      const parsed = parseJson(result.stdout);
+      expect(result.exitCode).toBe(8);
+      expect(result.stdout).toBe("");
+      const parsed = parseJson(result.stderr);
       expect(parsed.result).toBe("USER_ALREADY_EXISTS");
     });
   });
@@ -98,7 +102,8 @@ describe("E2E: users", () => {
     test("rejects non-existent user", async () => {
       const result = await runAgt(["users", "revoke", "nonexistent"], dir);
 
-      expect(result.exitCode).toBe(1);
+      expect(result.exitCode).toBe(9);
+      expect(result.stdout).toBe("");
 
       const parsed = parseJson(result.stderr);
       expect(parsed.result).toBe("USER_NOT_FOUND");

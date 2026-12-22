@@ -1,10 +1,11 @@
 import { AgentrackError } from "../../core/errors";
 import { Tracker } from "../../core/tracker";
-import type { IssueStatus, ListParams } from "../../types";
+import type { ListParams } from "../../types";
 import { writeStderr, writeStdout } from "../output";
 
 interface ListOptions {
   status?: string;
+  statusCategory?: "pending" | "ready" | "closed";
   assignee?: string;
   tags?: string;
   parentId?: string;
@@ -18,9 +19,8 @@ export async function listAction(options: ListOptions): Promise<void> {
     const tracker = new Tracker();
     const params: ListParams = {};
 
-    if (options.status !== undefined) {
-      params.status = options.status as IssueStatus | "open";
-    }
+    if (options.status !== undefined) params.status = options.status;
+    if (options.statusCategory !== undefined) params.statusCategory = options.statusCategory;
     if (options.assignee !== undefined) params.assignee = options.assignee;
     if (options.tags !== undefined) {
       params.tags = options.tags.split(",").map((t) => t.trim());

@@ -45,9 +45,10 @@ describe("E2E: events list", () => {
 
     const parsed = parseJson(result.stdout);
     expect(Array.isArray(parsed)).toBe(true);
-    expect(parsed).toHaveLength(2); // creation + initial update
+    expect(parsed).toHaveLength(3); // creation + authoritative level + initial update
     expect(parsed[0].type).toBe("creation");
-    expect(parsed[1].type).toBe("update");
+    expect(parsed[1].type).toBe("level-assigned");
+    expect(parsed[2].type).toBe("update");
   });
 
   test("shows events after update", async () => {
@@ -59,8 +60,8 @@ describe("E2E: events list", () => {
     expect(result.exitCode).toBe(0);
 
     const parsed = parseJson(result.stdout);
-    expect(parsed).toHaveLength(3);
-    expect(parsed[2].type).toBe("update");
+    expect(parsed).toHaveLength(4);
+    expect(parsed[3].type).toBe("update");
   });
 
   test("prints NOT_FOUND for non-existent id", async () => {

@@ -206,9 +206,14 @@ describe("pointer file operations", () => {
     expect(readBranchPointer(testDir)).toBeNull();
   });
 
-  test("readBranchPointer returns null for malformed JSON", () => {
+  test("readBranchPointer returns INVALID_STATE for malformed JSON", () => {
     writeFileSync(join(testDir, ".agentrack.json"), "not json{{{");
-    expect(readBranchPointer(testDir)).toBeNull();
+    const result = readBranchPointer(testDir);
+    expect(result).toBeInstanceOf(AgentrackError);
+    if (!(result instanceof AgentrackError)) throw new Error("Expected returned AgentrackError");
+    expect(result.result).toBe("INVALID_STATE");
+    expect(result.message).toContain("malformed");
+    expect(readFileSync(join(testDir, ".agentrack.json"), "utf-8")).toBe("not json{{{");
   });
 
   test("readBranchPointer returns null for missing branch field", () => {

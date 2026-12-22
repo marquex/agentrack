@@ -1,21 +1,29 @@
 import { join } from "node:path";
 import type { IndexEntry, IndexFile, IssueId } from "../types";
 import { atomicWriteJSON, readJSON } from "./file-io";
+import type { TransactionContext } from "./transaction";
 
 const INDEX_FILE = "index.json";
 
 /**
  * Read the index file from the tracker directory.
  */
-export async function readIndex(trackerDir: string): Promise<IndexFile> {
-  return readJSON<IndexFile>(join(trackerDir, INDEX_FILE));
+export async function readIndex(
+  trackerDir: string,
+  context?: TransactionContext,
+): Promise<IndexFile> {
+  return readJSON<IndexFile>(join(trackerDir, INDEX_FILE), context);
 }
 
 /**
  * Write the index file to the tracker directory atomically.
  */
-export async function writeIndex(trackerDir: string, index: IndexFile): Promise<void> {
-  await atomicWriteJSON(join(trackerDir, INDEX_FILE), index);
+export async function writeIndex(
+  trackerDir: string,
+  index: IndexFile,
+  context?: TransactionContext,
+): Promise<void> {
+  await atomicWriteJSON(join(trackerDir, INDEX_FILE), index, context);
 }
 
 /**
@@ -43,8 +51,12 @@ function binarySearchIndex(entries: IndexEntry[], id: IssueId): number {
  * Insert entry into the correct array (open or closed) maintaining sort by id.
  * Returns a new IndexFile (immutable — original is not mutated).
  */
-export function insertEntry(index: IndexFile, entry: IndexEntry): IndexFile {
-  const isOpen = entry.status !== "closed";
+export function insertEntry(
+  index: IndexFile,
+  entry: IndexEntry,
+  isClosed = entry.status === "closed",
+): IndexFile {
+  const isOpen = !isClosed;
   const arr = isOpen ? index.open : index.closed;
 
   // Find insertion point via binary search
@@ -66,7 +78,7 @@ export function insertEntry(index: IndexFile, entry: IndexEntry): IndexFile {
   const childrenOf = { ...index.childrenOf };
   if (entry.parentId) {
     const existing = childrenOf[entry.parentId] ?? [];
-    childrenOf[entry.parentId] = [...existing, entry.id];
+    if (!existing.includes(entry.id)) childrenOf[entry.parentId] = [...existing, entry.id];
   }
 
   return isOpen ? { ...index, open: newArr, childrenOf } : { ...index, closed: newArr, childrenOf };
@@ -81,47 +93,40 @@ export function updateEntry(
   index: IndexFile,
   id: IssueId,
   updates: Partial<IndexEntry>,
+  isClosed = (updates.status ?? findEntry(index, id)?.status) === "closed",
 ): IndexFile {
-  // Try to find in open array
   const openIdx = binarySearchIndex(index.open, id);
-  if (openIdx !== -1) {
-    const oldEntry = index.open[openIdx];
-    if (!oldEntry) return index;
-    const newEntry: IndexEntry = { ...oldEntry, ...updates };
+  const closedIdx = openIdx === -1 ? binarySearchIndex(index.closed, id) : -1;
+  const wasClosed = openIdx === -1 && closedIdx !== -1;
+  const oldEntry = openIdx !== -1 ? index.open[openIdx] : index.closed[closedIdx];
+  if (!oldEntry) return index;
+  const newEntry: IndexEntry = { ...oldEntry, ...updates };
 
-    // If status changed to closed, move to closed array
-    if (newEntry.status === "closed") {
-      const newOpen = [...index.open.slice(0, openIdx), ...index.open.slice(openIdx + 1)];
-      return insertEntry({ ...index, open: newOpen }, newEntry);
-    }
-
-    // Stay in open — update in place
-    const newOpen = [...index.open];
-    newOpen[openIdx] = newEntry;
-    return { ...index, open: newOpen };
+  if (wasClosed === isClosed) {
+    const entries = wasClosed ? [...index.closed] : [...index.open];
+    entries[wasClosed ? closedIdx : openIdx] = newEntry;
+    return wasClosed ? { ...index, closed: entries } : { ...index, open: entries };
   }
 
-  // Try to find in closed array
-  const closedIdx = binarySearchIndex(index.closed, id);
-  if (closedIdx !== -1) {
-    const oldEntry = index.closed[closedIdx];
-    if (!oldEntry) return index;
-    const newEntry: IndexEntry = { ...oldEntry, ...updates };
+  const withoutEntry = wasClosed
+    ? { ...index, closed: [...index.closed.slice(0, closedIdx), ...index.closed.slice(closedIdx + 1)] }
+    : { ...index, open: [...index.open.slice(0, openIdx), ...index.open.slice(openIdx + 1)] };
+  return insertEntry(withoutEntry, newEntry, isClosed);
+}
 
-    // If status changed from closed to open, move to open array
-    if (newEntry.status !== "closed") {
-      const newClosed = [...index.closed.slice(0, closedIdx), ...index.closed.slice(closedIdx + 1)];
-      return insertEntry({ ...index, closed: newClosed }, newEntry);
-    }
-
-    // Stay in closed — update in place
-    const newClosed = [...index.closed];
-    newClosed[closedIdx] = newEntry;
-    return { ...index, closed: newClosed };
+/** Rebuild only the derived open/closed buckets while preserving hierarchy metadata. */
+export function reclassifyIndex(
+  index: IndexFile,
+  isClosed: (entry: IndexEntry) => boolean,
+): IndexFile {
+  const open: IndexEntry[] = [];
+  const closed: IndexEntry[] = [];
+  for (const entry of [...index.open, ...index.closed]) {
+    (isClosed(entry) ? closed : open).push(entry);
   }
-
-  // Entry not found — return unchanged
-  return index;
+  open.sort((a, b) => a.id.localeCompare(b.id));
+  closed.sort((a, b) => a.id.localeCompare(b.id));
+  return { ...index, open, closed };
 }
 
 /**
